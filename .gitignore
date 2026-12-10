@@ -1,0 +1,36 @@
+# Model checkpoints
+Checkpoints/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.bin
+
+# Generated data and outputs
+outputs/
+results/
+generated_images/
+datasets/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.log
+.pytest_cache/
+
+# Environments
+.venv/
+venv/
+env_dir/
+
+# Secrets
+.env
+.env.*
+
+# Archives
+*.zip
+
+# IDE
+.vscode/
+.idea/
