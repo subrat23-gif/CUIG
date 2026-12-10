@@ -1,0 +1,422 @@
+\documentclass[aspectratio=169,10pt]{beamer}
+\usetheme{Boadilla}
+\usefonttheme{professionalfonts}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{graphicx}
+\usepackage{booktabs,tabularx,array,multicol}
+\usepackage{amsmath,amssymb}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,shapes.geometric,calc}
+\usepackage{xcolor}
+\usepackage{ragged2e}
+\usepackage{hyperref}
+
+% ---- Visual system ----
+\definecolor{Navy}{HTML}{10243A}
+\definecolor{Teal}{HTML}{087E8B}
+\definecolor{Mint}{HTML}{DDF3F1}
+\definecolor{Amber}{HTML}{F2B544}
+\definecolor{Rose}{HTML}{D95D5D}
+\definecolor{Ink}{HTML}{243447}
+\definecolor{Muted}{HTML}{64748B}
+\definecolor{Pale}{HTML}{F3F6FA}
+\setbeamercolor{normal text}{fg=Ink,bg=white}
+\setbeamercolor{structure}{fg=Teal}
+\setbeamercolor{frametitle}{fg=white,bg=Navy}
+\setbeamercolor{title}{fg=white}
+\setbeamercolor{subtitle}{fg=Mint}
+\setbeamercolor{block title}{fg=white,bg=Teal}
+\setbeamercolor{block body}{fg=Ink,bg=Pale}
+\setbeamercolor{alerted text}{fg=Rose}
+\setbeamertemplate{navigation symbols}{}
+\setbeamertemplate{footline}{%
+  \leavevmode\hbox{\begin{beamercolorbox}[wd=.82\paperwidth,ht=2.6ex,dp=1.1ex,leftskip=1em]{author in head/foot}\color{Muted}\scriptsize DSE 413 \;|\; Continual Unlearning\end{beamercolorbox}%
+  \begin{beamercolorbox}[wd=.18\paperwidth,ht=2.6ex,dp=1.1ex,rightskip=1em plus1fil]{date in head/foot}\color{Muted}\scriptsize\insertframenumber/\inserttotalframenumber\end{beamercolorbox}}}
+\setbeamertemplate{itemize item}{\color{Teal}\scriptsize$\blacktriangleright$}
+\setbeamertemplate{itemize subitem}{\color{Amber}\tiny$\bullet$}
+\setlength{\tabcolsep}{5pt}
+\renewcommand{\arraystretch}{1.18}
+\graphicspath{{cuig_slide_assets/}}
+
+\newcommand{\smallsource}[1]{\vspace{1mm}{\tiny\color{Muted}#1}}
+\newcommand{\tagline}[1]{\textcolor{Teal}{\bfseries\small #1}}
+\newcommand{\metric}[2]{\begin{beamercolorbox}[rounded=true,sep=6pt,wd=\linewidth]{block body}\centering{\Large\bfseries\textcolor{Navy}{#1}}\\[-1pt]{\scriptsize\color{Muted}#2}\end{beamercolorbox}}
+\newcommand{\paperquote}[1]{{\small\itshape\color{Navy}“#1”}}
+
+\title{Continual Unlearning for Text-to-Image Diffusion Models: A Regularization Perspective}
+\author{Subrat Kumar Pattanayak \and Ayush Raj \and Shiv Raj Singh}
+\date{DSE 413 \;|\; November 2026}
+
+\begin{document}
+
+% ---------------------------------------------------------
+% 1. TITLE
+% ---------------------------------------------------------
+{\setbeamertemplate{footline}{}
+\begin{frame}[plain]
+  \begin{tikzpicture}[remember picture,overlay]
+    \fill[Navy] (current page.south west) rectangle (current page.north east);
+    \fill[Teal] (current page.south west) rectangle ([yshift=0.16cm]current page.south east);
+    \fill[Amber] ([xshift=0.94\paperwidth]current page.south west) rectangle ([xshift=0.955\paperwidth,yshift=\paperheight]current page.south west);
+    \node[anchor=north west,text=Mint,font=\bfseries\small] at ([xshift=0.65cm,yshift=-0.55cm]current page.north west) {DSE 413};
+    \node[anchor=west,text=white,font=\bfseries\LARGE,align=left,text width=13.5cm] at ([xshift=0.8cm,yshift=1.0cm]current page.west) {Continual Unlearning for Text-to-Image\\Diffusion Models: A Regularization Perspective};
+    \node[anchor=west,text=Mint,font=\large,align=left] at ([xshift=0.82cm,yshift=-1.15cm]current page.west) {Subrat Kumar Pattanayak \quad Ayush Raj \quad Shiv Raj Singh};
+    \node[anchor=south west,text=white!70,font=\small,text width=9.2cm] at ([xshift=0.82cm,yshift=0.55cm]current page.south west) {Paper review and two extensions: Threshold-Aware Merging \& Adaptive Anchor Assignment};
+    \node[anchor=south east,text=white!60,font=\small] at ([xshift=-0.65cm,yshift=0.55cm]current page.south east) {November 2026};
+  \end{tikzpicture}
+\end{frame}}
+
+% ---------------------------------------------------------
+% 2. MOTIVATION + SETUP + METRICS + DATA + FIGURE 1
+% ---------------------------------------------------------
+\begin{frame}{Motivation, benchmark and evaluation}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.46\textwidth}
+    \scriptsize
+    \tagline{MOTIVATION}
+    \begin{itemize}\setlength\itemsep{3pt}
+      \item Unlearning requests arrive sequentially, not necessarily all at once.
+      \item Each update must remove the requested concept while retaining unrelated generative capabilities.
+      \item Repeated updates can damage the model's retained knowledge.
+    \end{itemize}
+    \vspace{1mm}
+    \tagline{EXPERIMENTAL SETUP \& DATA}
+    \begin{itemize}\setlength\itemsep{2pt}
+      \item UnlearnCanvas fine-tuned Stable Diffusion; classifiers cover 60 styles and 20 object classes.
+      \item Two settings: 12 target styles or 12 target objects, processed sequentially.
+      \item Held-out retention: 12 styles and 8 objects; prompt template: \texttt{A \{object\} image in \{style\} style.}
+      \item Five generated samples per held-out concept: 40 images/style target; 60 images/object target.
+    \end{itemize}
+  \end{column}
+  \begin{column}{0.52\textwidth}
+    \scriptsize
+    \centering
+    \includegraphics[width=\linewidth,height=0.39\textheight,keepaspectratio]{paper_fig1.png}
+    \vspace{2mm}
+    \tagline{METRICS}
+    \begin{tabularx}{\linewidth}{>{\bfseries}p{1.15cm}X}
+      UA & Fraction of generated images where the unlearned target is no longer predicted.\\
+      RA-I & Retention accuracy for concepts in the same domain.\\
+      RA-C & Retention accuracy for concepts in the other domain.\\
+    \end{tabularx}
+  \end{column}
+\end{columns}
+\smallsource{Paper Sections 4.1--4.2. Figure reproduced from the supplied paper PDF.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 3. SECTION 5 - RESULTS
+% ---------------------------------------------------------
+\begin{frame}{Section 5 | Sequential unlearning causes utility collapse}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.49\textwidth}
+    \includegraphics[width=\linewidth]{paper_fig3.png}
+    \smallsource{Paper Figure 3: ConAbl, sequential vs. simultaneous.}
+  \end{column}
+  \begin{column}{0.48\textwidth}
+    \tagline{WHAT THE PAPER SHOWS}
+    \begin{itemize}\setlength\itemsep{6pt}
+      \item Single-request unlearning performs well across UA and retention.
+      \item With sequential requests, UA remains high while RA-I and RA-C fall sharply.
+      \item Simultaneous unlearning retains utility better, but retrains all prior targets at every new request.
+    \end{itemize}
+    \vspace{2mm}
+    \begin{block}{Central trade-off}
+      Sequential updates are efficient but accumulate interference; simultaneous updates preserve utility at substantially higher retraining cost.
+    \end{block}
+  \end{column}
+\end{columns}
+\smallsource{Paper Section 5.1; Figure 3.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 4. SECTION 5 - DRIFT
+% ---------------------------------------------------------
+\begin{frame}{Section 5 | Cumulative parameter drift explains the failure}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.57\textwidth}
+    \includegraphics[width=\linewidth]{paper_fig4.png}
+    \smallsource{Paper Figure 4: parameter-update magnitude across requests and methods.}
+  \end{column}
+  \begin{column}{0.40\textwidth}
+    \tagline{EMPIRICAL OBSERVATION}
+    \begin{itemize}\setlength\itemsep{5pt}
+      \item Sequential unlearning produces increasing deviation from pretrained weights.
+      \item Simultaneous and independent updates remain comparatively bounded.
+      \item The paper links retention degradation to this accumulated displacement.
+    \end{itemize}
+    \vspace{2mm}
+    \paperquote{High retention in sequential continual unlearning requires regularizing parameter drift.}
+  \end{column}
+\end{columns}
+\vspace{1mm}
+\begin{equation*}
+\left|L(\theta^\star,C^r)-L(\theta^\dagger,C^r)\right|
+\leq \|\nabla L\|\,\|\theta^\star-\theta^\dagger\|
++\tfrac{1}{2}\|H\|\,\|\theta^\star-\theta^\dagger\|^2
+\end{equation*}
+\smallsource{Paper Section 5.2. The bound motivates controlling distance from the pretrained parameters.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 5. SECTION 6
+% ---------------------------------------------------------
+\begin{frame}{Section 6 | Add-on regularization for continual unlearning}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.53\textwidth}
+    \includegraphics[width=\linewidth]{paper_fig6.png}
+    \smallsource{Paper Figure 6: retention under add-on regularizers.}
+  \end{column}
+  \begin{column}{0.43\textwidth}
+    \tagline{REGULARIZATION OPTIONS}
+    \begin{enumerate}\setlength\itemsep{5pt}
+      \item Update-norm regularization
+      \item Selective fine-tuning (SelFT)
+      \item Model merging
+      \item Gradient projection (semantic-aware; Section 7)
+    \end{enumerate}
+    \vspace{2mm}
+    \begin{block}{Main result}
+      \paperquote{model merging delivers the strongest overall retention.}
+      \vspace{1mm}
+
+      Across regularizers, RA-C is generally higher than RA-I; in-domain retention remains harder.
+    \end{block}
+  \end{column}
+\end{columns}
+\smallsource{Paper Section 6.4; Figure 6.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 6. SECTION 7
+% ---------------------------------------------------------
+\begin{frame}{Section 7 | Semantic-aware gradient projection}
+\small
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.57\textwidth}
+    \includegraphics[width=\linewidth]{paper_fig7.png}
+    \smallsource{Paper Figure 7: similarity-retention relation, update distortion and projection schematic.}
+  \end{column}
+  \begin{column}{0.40\textwidth}
+    \tagline{KEY INSIGHT}
+    \begin{itemize}\setlength\itemsep{5pt}
+      \item Semantically similar concepts are more vulnerable to interference.
+      \item Updating cross-attention key/value projections can distort nearby concepts.
+      \item The method projects unlearning gradients away from the subspace associated with auxiliary concepts.
+    \end{itemize}
+    \vspace{2mm}
+    \paperquote{semantic awareness is crucial}
+    \vspace{1mm}
+    \begin{equation*}
+      g'=(I-P_{\mathcal S})g^*
+    \end{equation*}
+    \small{The projected update suppresses first-order changes along the protected semantic subspace.}
+  \end{column}
+\end{columns}
+\smallsource{Paper Section 7.1--7.3; Figure 7.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 7. TASK 1 GAP
+% ---------------------------------------------------------
+\section{Task 1: Threshold-Aware Adaptive Model Merging}
+\begin{frame}{Task 1 | Why threshold-aware merging?}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.48\textwidth}
+    \tagline{LIMITATION ADDRESSED}
+    \begin{itemize}\setlength\itemsep{7pt}
+      \item A single fixed interpolation coefficient treats all concepts alike.
+      \item Concept-erasure behaviour can change sharply with the coefficient.
+      \item Different concepts can therefore require different levels of model contribution to reach successful erasure.
+    \end{itemize}
+  \end{column}
+  \begin{column}{0.48\textwidth}
+    \tagline{OUR ADDITION}
+    \begin{itemize}\setlength\itemsep{7pt}
+      \item Estimate a minimum successful coefficient for each concept and TIES top-$k$ setting.
+      \item Use those concept-specific thresholds when weighting independent unlearning updates.
+      \item Keep the original TIES sign-election and task-vector merging structure.
+    \end{itemize}
+    \vspace{2mm}
+    \begin{block}{Design objective}
+      Maintain successful concept removal without applying one global coefficient to every concept.
+    \end{block}
+  \end{column}
+\end{columns}
+\smallsource{Task 1 extension, based on the assignment requirement and our threshold-sweep results.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 8. TASK 1 METHOD
+% ---------------------------------------------------------
+\begin{frame}{Task 1 | Concept-specific threshold estimation and merging}
+\centering
+\begin{tikzpicture}[
+  node distance=0.62cm and 0.55cm,
+  procbox/.style={rounded corners=3pt,draw=Teal,fill=Mint,minimum width=2.25cm,minimum height=1.05cm,align=center,font=\small\bfseries,text=Ink},
+  arr/.style={-{Latex[length=2.5mm]},thick,draw=Navy}
+]
+\node[procbox] (ind) {Independent\\unlearned models};
+\node[procbox,right=of ind] (sweep) {Sweep coefficient\\$\lambda$ for each concept};
+\node[procbox,right=of sweep] (thr) {Find minimum\\$\alpha_i^*(k)$};
+\node[procbox,right=of thr] (merge) {Threshold-aware\\TIES merge};
+\draw[arr] (ind)--(sweep); \draw[arr] (sweep)--(thr); \draw[arr] (thr)--(merge);
+\node[below=0.62cm of thr,draw=Amber,fill=white,rounded corners=3pt,align=center,text width=6.2cm,inner sep=7pt] (eq) {$\displaystyle \alpha_i^*(k)=\min\{\alpha:\mathrm{UA}_i(\alpha,k)\geq99\%\}$};
+\draw[arr] (thr.south)--(eq.north);
+\end{tikzpicture}
+\vspace{4mm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+  \tagline{CALIBRATION}
+  \begin{itemize}\item 12 concepts per domain.\item TIES top-$k$ values: 0.20, 0.40, 0.60, 0.80 (where available).\item Coarse step 0.25; refinement step 0.05.\end{itemize}
+\end{column}
+\begin{column}{0.48\textwidth}
+  \tagline{MERGING}
+  \begin{itemize}\item Assign the calibrated coefficient to each concept update.\item Merge weighted task vectors with the TIES procedure.\item Evaluate cumulative style and object unlearning.\end{itemize}
+\end{column}
+\end{columns}
+\smallsource{Our implementation and calibrated threshold records; all 84 available concept/top-$k$ thresholds passed validation. Style top-$k=0.20$ was not available.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 9. TASK 1 RESULTS
+% ---------------------------------------------------------
+\begin{frame}{Task 1 | Main quantitative results}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.54\textwidth}
+    \tagline{MEDIAN MINIMUM COEFFICIENT $\alpha^*$}
+    \small
+    \begin{tabular}{lrrrr}
+      \toprule
+      Domain & $k=.20$ & $.40$ & $.60$ & $.80$\\
+      \midrule
+      Object & 1.175 & 0.850 & 0.750 & 0.725\\
+      Style  & --    & 0.875 & 0.825 & 0.825\\
+      \bottomrule
+    \end{tabular}
+    \vspace{3mm}
+    \metric{84/84}{available concept--top-$k$ thresholds validated}
+    \vspace{2mm}
+    \metric{$\geq99\%$}{target UA reached at every recorded threshold}
+  \end{column}
+  \begin{column}{0.42\textwidth}
+    \tagline{CUMULATIVE RELATIVE DRIFT}
+    \small
+    \begin{tabular}{llrr}
+      \toprule
+      Domain & Merge & Original & Adaptive\\
+      \midrule
+      Object & final step & 7.07\% & 1.95\%\\
+      Style & final available step & 5.29\% & 1.76\%\\
+      \bottomrule
+    \end{tabular}
+    \vspace{3mm}
+    \begin{block}{Interpretation}
+      The calibrated thresholds meet the requested erasure target. The available drift records show lower cumulative relative drift for the adaptive merge at the reported terminal steps.
+    \end{block}
+  \end{column}
+\end{columns}
+\smallsource{Source: \texttt{threshold\_summary\_all.csv}, \texttt{threshold\_validation.csv} and \texttt{subtask5\_parameter\_drift\_long.csv}. Median is across 12 concepts per domain/top-$k$. Drift uses the terminal available sequences (Waterfalls for objects; Vibrant Flow for styles). Style $k=.20$ was absent. Task 1 RA-I/RA-C values were not reliably recoverable from the supplied evaluation export and are therefore not reported.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 10. TASK 2 GAP
+% ---------------------------------------------------------
+\section{Task 2: Adaptive Anchor Assignment}
+\begin{frame}{Task 2 | From fixed anchors to adaptive assignment}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.48\textwidth}
+    \tagline{PROBLEM MOTIVATION}
+    \begin{itemize}\setlength\itemsep{7pt}
+      \item Several targets mapped to one common anchor can concentrate parameter updates.
+      \item Repeated-anchor updates can reinforce one another and increase cumulative drift.
+      \item A fixed assignment does not account for the model's changing state after earlier requests.
+    \end{itemize}
+  \end{column}
+  \begin{column}{0.48\textwidth}
+    \tagline{OUR EXTENSION}
+    \begin{itemize}\setlength\itemsep{7pt}
+      \item Build candidate anchor pools from retained concepts.
+      \item Recompute anchor scores using the current model weights before each request.
+      \item Compare Shared, Independent and Adaptive assignment in both domains.
+    \end{itemize}
+    \vspace{2mm}
+    \begin{block}{Objective}
+      Reduce cumulative parameter drift while maintaining effective concept removal and retention.
+    \end{block}
+  \end{column}
+\end{columns}
+\smallsource{Task 2 report, Sections 2--3.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 11. TASK 2 METHOD
+% ---------------------------------------------------------
+\begin{frame}{Task 2 | Dynamic anchor-selection criterion}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.50\textwidth}
+    \tagline{CANDIDATE SETS}
+    \begin{itemize}\setlength\itemsep{5pt}
+      \item Objects: 8 retained classes.
+      \item Styles: 12 retained styles.
+      \item Shared: a small fixed anchor set (one style anchor for all style targets).
+      \item Independent: semantic matching computed once before training.
+      \item Adaptive: select again at the start of every incoming request.
+    \end{itemize}
+  \end{column}
+  \begin{column}{0.47\textwidth}
+    \tagline{ADAPTIVE SCORE}
+    \begin{align*}
+      s(a)={}&\;\mathrm{sim}(t,a)+\mathrm{align}(a)\\
+             &-\mathrm{cost}(t,a)-0.3\,\mathrm{load}(a)
+    \end{align*}
+    \small
+    \begin{itemize}\setlength\itemsep{3pt}
+      \item Similarity: cosine between current projected concept features.
+      \item Alignment: consistency with mean earlier updates.
+      \item Cost: relative feature-space movement from target to anchor.
+      \item Load: previous uses of the candidate anchor.
+    \end{itemize}
+    \vspace{1mm}
+    \textbf{Weights:} $+1,+1,-1,-0.3$. Reject candidates with similarity $<0.05$; choose the highest score.
+  \end{column}
+\end{columns}
+\smallsource{Task 2 report, Section 3.3. Criterion weights are design choices and were not tuned.}
+\end{frame}
+
+% ---------------------------------------------------------
+% 12. TASK 2 RESULTS
+% ---------------------------------------------------------
+\begin{frame}{Task 2 | Results at the 12th unlearning request}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Domain & Strategy & UA $\uparrow$ & RA-I $\uparrow$ & RA-C $\uparrow$ & Drift $\downarrow$\\
+\midrule
+Object & Shared      & 69.86 & 90.00 & 99.83 & 0.0445\\
+Object & Independent & 55.97 & 97.50 & 99.67 & 0.0391\\
+Object & Adaptive    & 53.75 & 97.71 & 99.83 & 0.0388\\
+\midrule
+Style  & Shared      & 91.88 & 47.08 & 98.33 & 0.0336\\
+Style  & Independent & 67.71 & 93.96 & 98.02 & 0.0322\\
+Style  & Adaptive    & 71.04 & 96.67 & 99.17 & 0.0312\\
+\bottomrule
+\end{tabular}
+\vspace{4mm}
+\begin{columns}[T,onlytextwidth]
+  \begin{column}{0.49\textwidth}
+    \begin{block}{What improved}
+      Adaptive has the highest RA-I and lowest drift in both domains; its drift advantage over Independent is small.
+    \end{block}
+  \end{column}
+  \begin{column}{0.49\textwidth}
+    \begin{block}{Trade-off and caution}
+      Object UA is lower for Adaptive than Shared. One training run per setting; no error bars, so superiority over Independent is not established.
+    \end{block}
+  \end{column}
+\end{columns}
+\smallsource{Source: Adaptive Anchor Assignment for Continual Unlearning: Task 2 Report, Table in Section 5.1 (page 5). Scores are percentages; drift is relative cumulative drift.}
+\end{frame}
+
+\end{document}

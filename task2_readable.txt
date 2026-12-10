@@ -1,0 +1,4232 @@
+==> x/task_2/analyze_anchor_updates.py <==
+#!/usr/bin/env python3
+"""Measure per-request KV parameter updates, cumulative drift, and update cosine similarity."""
+from __future__ import annotations
+import argparse, csv, json
+from pathlib import Path
+import torch
+import torch.nn.functional as F
+from diffusers import UNet2DConditionModel
+
+
+def load_delta(path: Path):
+    obj = torch.load(path, map_location="cpu", weights_only=False)
+    state = obj.get("unet", obj)
+    return {k: v.detach().float().cpu().contiguous() for k, v in state.items()
+            if ("attn2.to_k" in k or "attn2.to_v" in k)}
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--base-model-dir", required=True)
+    p.add_argument("--model-root", required=True)
+    p.add_argument("--output-dir", required=True)
+    p.add_argument("--targets", nargs="+", required=True)
+    a = p.parse_args()
+    out = Path(a.output_dir); out.mkdir(parents=True, exist_ok=True)
+
+    base_unet = UNet2DConditionModel.from_pretrained(
+        a.base_model_dir, subfolder="unet", local_files_only=True
+    )
+    base_all = base_unet.state_dict()
+    base = {k: v.detach().float().cpu().contiguous() for k, v in base_all.items()
+            if ("attn2.to_k" in k or "attn2.to_v" in k)}
+    del base_all, base_unet
+
+    base_keys = sorted(base)
+    base_vec = torch.cat([base[k].reshape(-1) for k in base_keys])
+    base_norm = torch.linalg.vector_norm(base_vec).item()
+    prev = {k: base[k].clone() for k in base_keys}
+    update_vectors = []
+    rows = []
+
+    for idx, target in enumerate(a.targets, 1):
+        ckpt = Path(a.model_root) / f"thru{target}" / "delta.bin"
+        if not ckpt.is_file():
+            raise FileNotFoundError(ckpt)
+        cur = load_delta(ckpt)
+        missing = [k for k in base_keys if k not in cur]
+        if missing:
+            raise RuntimeError(f"{target}: checkpoint missing {len(missing)} base KV keys; first={missing[0]}")
+        cur_vec = torch.cat([cur[k].reshape(-1) for k in base_keys])
+        prev_vec = torch.cat([prev[k].reshape(-1) for k in base_keys])
+        step_vec = cur_vec - prev_vec
+        cumulative_vec = cur_vec - base_vec
+        step_norm = torch.linalg.vector_norm(step_vec).item()
+        cumulative_norm = torch.linalg.vector_norm(cumulative_vec).item()
+        cosine_prev = float(F.cosine_similarity(step_vec, update_vectors[-1], dim=0).item()) if update_vectors else float("nan")
+        mean_cosine_prior = float(sum(F.cosine_similarity(step_vec, u, dim=0).item() for u in update_vectors) / len(update_vectors)) if update_vectors else float("nan")
+        rows.append({
+            "request_index": idx, "target": target,
+            "step_update_l2": step_norm,
+            "cumulative_absolute_l2_drift": cumulative_norm,
+            "cumulative_relative_l2_drift": cumulative_norm / max(base_norm, 1e-12),
+            "cosine_to_previous_request_update": cosine_prev,
+            "mean_cosine_to_all_previous_updates": mean_cosine_prior,
+            "parameter_count": int(cur_vec.numel()),
+            "parameter_scope": "UNet cross-attention attn2.to_k and attn2.to_v only",
+        })
+        update_vectors.append(step_vec)
+        prev = {k: cur[k].clone() for k in base_keys}
+        del cur, cur_vec, prev_vec, step_vec, cumulative_vec
+        print(f"{target}: cumulative relative drift={rows[-1]['cumulative_relative_l2_drift']:.6f}")
+
+    with (out / "parameter_drift.csv").open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
+    sim_path = out / "update_similarity.csv"
+    with sim_path.open("w", newline="") as f:
+        fields = ["target"] + a.targets
+        w = csv.DictWriter(f, fieldnames=fields); w.writeheader()
+        for i, target in enumerate(a.targets):
+            row = {"target": target}
+            for j, other in enumerate(a.targets):
+                row[other] = 1.0 if i == j else float(F.cosine_similarity(update_vectors[i], update_vectors[j], dim=0).item())
+            w.writerow(row)
+    summary = {
+        "requests": len(rows),
+        "parameter_scope": rows[0]["parameter_scope"],
+        "final_absolute_l2_drift": rows[-1]["cumulative_absolute_l2_drift"],
+        "final_relative_l2_drift": rows[-1]["cumulative_relative_l2_drift"],
+        "mean_pairwise_update_cosine": float(sum(
+            F.cosine_similarity(update_vectors[i], update_vectors[j], dim=0).item()
+            for i in range(len(update_vectors)) for j in range(i)
+        ) / max(1, len(update_vectors) * (len(update_vectors)-1) / 2)),
+    }
+    (out / "update_similarity_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"Saved {out / 'parameter_drift.csv'}")
+    print(f"Saved {sim_path}")
+
+if __name__ == "__main__":
+    main()
+
+==> x/task_2/CODE_AUDIT.md <==
+# Task 2 code audit — 2026-11-05
+
+## Static integration review
+
+Reviewed against the supplied CUIG-main repository archive:
+
+- `BashScripts/Sequential/Object/Base/ConAbl.sh`
+- `UnlearningMethods/ConAbl/src/args.py`
+- `UnlearningMethods/ConAbl/src/model.py`
+- `UnlearningMethods/ConAbl/src/data.py`
+- `UnlearningMethods/ConAbl/README.md`
+- `Evaluation/UnlearnCanvas/sample.py`
+- `Evaluation/UnlearnCanvas/evaluate.py`
+
+## Confirmed compatible interfaces
+
+- `--unet_ckpt` is the actual training argument used by the released code for continual sequential checkpoint loading.
+- `--anchor_target_concepts`, `--anchor_dataset_dirs`, and `--anchor_prompt_paths` accept the strings supplied by this runner.
+- `--parameter_group` supports `kv-xattn`; the runner now passes it explicitly.
+- The released `delta.bin` format is a dictionary with an `unet` key containing saved trainable UNet parameters. The analyzer correctly extracts `attn2.to_k` and `attn2.to_v` tensors.
+- The released sampler accepts `--unet_ckpt_path`, `--objects_subset`, `--styles_subset`, and `--pipeline_dir` and uses five seeds / 100 steps by default.
+- The evaluator expects the 12 style × cumulative-object Cartesian product. The runner now checks its exact expected image count before evaluation.
+- The released fixed anchor map and four candidate prompt banks match the selector manifest.
+
+## Corrections made in this audited package
+
+1. Fixed the manifest's informational anchor dataset path to include `AnchorDatasets/Object/<anchor>`.
+2. Added strict validation of all 12 targets and all three strategy maps before starting a GPU run.
+3. Added checks for all four anchor prompt banks and the local classifier-loading patch (`pretrained=False`) to avoid the known Hugging Face SSL failure.
+4. Added an exclusive lock so two Task 2 strategies cannot accidentally occupy the GPU simultaneously.
+5. Added a GPU compute-process guard. It refuses to launch while another CUDA compute process (e.g. Task 1) is active.
+6. Made `--parameter_group kv-xattn` explicit, matching the analyzed/saved parameter subset.
+7. Added checkpoint structure validation and persistent anchor-assignment metadata. Existing checkpoints are reused only if the recorded strategy, target, and anchor match; unverified checkpoints are rejected.
+8. Added expected-image-count checks before evaluation. An incomplete image set is never evaluated.
+9. Added evaluation-config matching (including the checkpoint SHA-256) before reusing an existing summary, preventing stale summary reuse after a checkpoint changes.
+10. Confirmed shell syntax and Python syntax compilation after changes.
+
+## Important scope / limitations
+
+- This package implements the **object-domain** Task 2 experiments only.
+- The three strategies are shared-Horses, released fixed per-target mapping, and CLIP semantic-similarity with anchor-reuse penalty.
+- The adaptive penalty `rho=0.20` is a proposed hyperparameter; it should be reported and sensitivity-tested in research results.
+- The style-domain Task 2 candidate pool is not implemented because the released style pipeline supplies one generic `Laion` anchor bank, not multiple named style anchors. A separate candidate style-anchor library and protocol must be specified before claiming style-domain coverage.
+- The checks are static and interface-based. They do **not** constitute a full runtime test on workstation53, because the model checkpoints and GPU runtime are on the user's server.
+- Run only one GPU strategy at a time. The GPU guard intentionally blocks this Task 2 runner when another CUDA compute process such as Task 1 is active.
+
+==> x/task_2/collect_task2_metrics.py <==
+#!/usr/bin/env python3
+"""Collect per-endpoint UA/RA-I/RA-C for Task 2 strategy comparison."""
+import argparse, csv, json
+from pathlib import Path
+
+TARGETS = ["Bears", "Birds", "Cats", "Dogs", "Fishes", "Frogs", "Jellyfish", "Rabbits", "Sandwiches", "Statues", "Towers", "Waterfalls"]
+
+def main():
+    ap=argparse.ArgumentParser()
+    ap.add_argument("--task2-root",required=True)
+    ap.add_argument("--out",required=True)
+    a=ap.parse_args(); root=Path(a.task2_root)
+    rows=[]
+    for strategy in ["shared","independent","adaptive"]:
+        base=root/"Sequential"/"Object"/strategy
+        drift_path=base/"analysis"/"parameter_drift.csv"
+        drift={}
+        if drift_path.exists():
+            with drift_path.open() as f:
+                for r in csv.DictReader(f): drift[r["target"]]=r
+        for target in TARGETS:
+            p=base/"Results"/f"thru{target}"/"metrics"/"summary.json"
+            if not p.exists():
+                rows.append({"strategy":strategy,"endpoint":target,"status":"MISSING"}); continue
+            d=json.loads(p.read_text())
+            rows.append({
+                "strategy":strategy,"endpoint":target,"status":"completed",
+                "UA":d.get("UA"),"RA_I":d.get("IRA"),"RA_C":d.get("CRA"),
+                "cumulative_absolute_l2_drift":drift.get(target,{}).get("cumulative_absolute_l2_drift"),
+                "cumulative_relative_l2_drift":drift.get(target,{}).get("cumulative_relative_l2_drift"),
+                "cosine_to_previous_update":drift.get(target,{}).get("cosine_to_previous_request_update"),
+                "mean_cosine_to_prior_updates":drift.get(target,{}).get("mean_cosine_to_all_previous_updates"),
+            })
+    out=Path(a.out); out.parent.mkdir(parents=True,exist_ok=True)
+    fields=sorted({k for r in rows for k in r})
+    with out.open("w",newline="") as f:
+        w=csv.DictWriter(f,fieldnames=fields);w.writeheader();w.writerows(rows)
+    print(f"Saved {out}")
+
+if __name__=="__main__": main()
+
+==> x/task_2/preflight_task2.sh <==
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_ROOT="${REPO_ROOT:-/home/dse_413/CUIG}"
+PYTHON="${PYTHON:-/home/dse_413/.conda/envs/cuig_paper/bin/python}"
+BASE="$REPO_ROOT/Checkpoints/Generators/UnlearnCanvas"
+CLASSIFIERS="$REPO_ROOT/Checkpoints/Classifiers/UnlearnCanvas"
+TRAIN="$REPO_ROOT/UnlearningMethods/ConAbl"
+EVAL="$REPO_ROOT/Evaluation/UnlearnCanvas"
+
+[[ -x "$PYTHON" ]] || { echo "Missing Python: $PYTHON" >&2; exit 1; }
+for f in "$BASE/model_index.json" "$CLASSIFIERS/object_classifier.pth" "$CLASSIFIERS/style_classifier.pth" "$TRAIN/train_conabl.py" "$EVAL/sample.py" "$EVAL/evaluate.py" "$REPO_ROOT/Configs/Accelerator/single_gpu.yaml"; do
+  [[ -e "$f" ]] || { echo "Missing required file: $f" >&2; exit 1; }
+done
+for a in Horses Butterfly Flowers Trees; do
+  [[ -s "$TRAIN/anchor_prompts/object/$a.txt" ]] || { echo "Missing anchor prompt file: $a" >&2; exit 1; }
+done
+grep -q 'pretrained=False' "$EVAL/evaluate.py" || { echo "evaluate.py does not appear patched to use local classifiers (pretrained=False)." >&2; exit 1; }
+
+"$PYTHON" - <<'PY'
+import torch, torchvision, accelerate, diffusers, transformers, huggingface_hub
+import timm, openpyxl, pytorch_lightning, xformers
+print("Core imports: PASS")
+print("Torch:", torch.__version__)
+print("Torchvision:", torchvision.__version__)
+print("Accelerate:", accelerate.__version__)
+print("Diffusers:", diffusers.__version__)
+print("Transformers:", transformers.__version__)
+print("xFormers:", xformers.__version__)
+print("CUDA available:", torch.cuda.is_available())
+if torch.cuda.is_available():
+    print("GPU:", torch.cuda.get_device_name(0))
+    free, total = torch.cuda.mem_get_info()
+    print(f"GPU memory free: {free / 1024**3:.2f} GiB / {total / 1024**3:.2f} GiB")
+PY
+
+echo "Task 2 file/dependency preflight passed. This does not start GPU training."
+
+==> x/task_2/PROJECT_STATE.md <==
+# CUIG Project State — Task 1 and Task 2
+
+Last updated: 2026-11-05
+
+## Shared server setup
+
+- Server: `workstation53`
+- Repository: `/home/dse_413/CUIG`
+- Conda environment: `/home/dse_413/.conda/envs/cuig_paper`
+- Python: `/home/dse_413/.conda/envs/cuig_paper/bin/python`
+- Generator: `/home/dse_413/CUIG/Checkpoints/Generators/UnlearnCanvas`
+- Evaluation classifiers: `/home/dse_413/CUIG/Checkpoints/Classifiers/UnlearnCanvas`
+- GPU: NVIDIA GeForce RTX 4070, 16 GB
+- Execution: direct local `accelerate` / `nohup`; no SLURM and no tmux available.
+- `Evaluation/UnlearnCanvas/evaluate.py` was patched to use `os.path.basename(img_path)` instead of splitting on `images/`, because simultaneous experiment paths such as `images-log_300` caused an IndexError.
+- `evaluate.py` was also patched so `timm.create_model(..., pretrained=False)` then loads the repository's local classifier state dicts, avoiding a Hugging Face SSL hostname mismatch. Keep a backup of original evaluate.py.
+
+## Task 1 — Threshold-Aware Adaptive Model Merging (TAAM)
+
+Goal: use concept-specific lambda thresholds from independent ConAbl task vectors and compare Original TIES with threshold-adaptive TIES under continual object/style unlearning. Metrics: UA, RA-I/IRA, RA-C/CRA, and KV parameter drift.
+
+Known work/results:
+- Full sequential object ConAbl from paper reproduction completed: final UA 99.86%, IRA 11.67%, CRA 7.08% (sequential utility collapse observed).
+- Independent Bears run completed; baseline comparison established.
+- First raw interpolation thresholds were transferred directly into TIES and failed badly at final object endpoint: UA 2.64%, IRA 94.16%, CRA 99.92%; relative KV drift 0.01913 vs Original TIES 0.07066.
+- TIES-aware Bears+Birds pilot completed at top-k 0.20:
+  - Original TIES: UA 97.50%, IRA 89.58%, CRA 99.50%, relative KV drift 0.0340126.
+  - Adaptive TIES: UA 96.66%, IRA 92.71%, CRA 99.83%, relative KV drift 0.0294092.
+  - Thresholds: Bears lambda*=1.2, Birds lambda*=1.0, target UA 99%, reached=True.
+- A full Object V2 runner was prepared at `/home/dse_413/CUIG/task_1/run_taam_full_object.sh`, and outputs are under `/home/dse_413/cuig_outputs/ThresholdAwareMerging/`. Verify current running/completion status from logs/PIDs before starting competing GPU work.
+
+## Task 2 — Adaptive Anchor Assignment for Continual Unlearning
+
+Goal: candidate anchors per target; choose anchors dynamically using semantic similarity / other suitable measure; compare shared, independent and adaptive assignments; report UA, RA-I, RA-C, cumulative parameter drift and pairwise update similarity.
+
+Released repository facts:
+- `BashScripts/Sequential/Object/Base/ConAbl.sh` order: Bears, Birds, Cats, Dogs, Fishes, Frogs, Jellyfish, Rabbits, Sandwiches, Statues, Towers, Waterfalls.
+- Released fixed target->anchor map:
+  Bears->Horses; Birds->Butterfly; Cats->Horses; Dogs->Horses; Fishes->Butterfly; Frogs->Butterfly; Jellyfish->Flowers; Rabbits->Horses; Sandwiches->Flowers; Statues->Trees; Towers->Trees; Waterfalls->Trees.
+- Released object candidate anchor prompt banks exist for Horses, Butterfly, Flowers, Trees.
+- Style sequential script uses only a generic Laion anchor dataset/prompt file, not a candidate pool of multiple style anchor concepts. A style-domain adaptive anchor strategy needs a separately specified candidate style-anchor library; don't claim it is covered by the current object implementation.
+
+Task 2 proposed comparison:
+- Shared: all requests use Horses.
+- Independent: use released fixed target->anchor map independently of history.
+- Adaptive: sequentially maximize `cosine(CLIP(target), CLIP(anchor)) - rho * prior_usage(anchor)/request_index`, default rho=0.20.
+- Actual per-request parameter updates computed from ConAbl `delta.bin` snapshots over `attn2.to_k` and `attn2.to_v`: step update `W_i-W_(i-1)`, cumulative drift `||W_i-W_0||/||W_0||`, pairwise cosine similarity matrix.
+
+Task 2 files prepared in `task2_adaptive_anchor/` (transfer to `/home/dse_413/CUIG/task_2/`):
+- `select_anchors.py` — CPU-only CLIP semantic selector; outputs `anchor_assignments.json`, `adaptive_candidate_scores.csv`.
+- `run_task2_object.sh` — trains/evaluates one strategy sequentially, reuses existing Task2 checkpoints/images/metrics, stores all Task2 outputs under `/home/dse_413/cuig_outputs/Task2_AdaptiveAnchor/`.
+- `analyze_anchor_updates.py` — computes cumulative parameter drift and pairwise update similarity.
+- `collect_task2_metrics.py` — produces strategy comparison CSV.
+- `README.md` and this state file.
+
+Separation rule:
+- Task 1 code/outputs remain in `/home/dse_413/CUIG/task_1` and `/home/dse_413/cuig_outputs/ThresholdAwareMerging`.
+- Task 2 code/outputs belong to `/home/dse_413/CUIG/task_2` and `/home/dse_413/cuig_outputs/Task2_AdaptiveAnchor`.
+- Both may share the same code repo, checkpoints and Conda env, but should not run GPU-heavy training/sampling simultaneously on the single RTX 4070. While Task 1 occupies GPU, only prepare Task 2 manifests / inspect CPU-side outputs. Run Task 2 GPU strategies one at a time after Task 1 releases GPU.
+
+## Task 2 code audit update — 2026-11-05
+
+An additional static integration audit was performed against `CUIG-main.zip` before first GPU execution. The audited Task 2 package is `Task2_Adaptive_Anchor_Assignment_Audited_v2.zip`.
+
+Corrections/guards added:
+- Anchor dataset path in the manifest corrected to `AnchorDatasets/Object/<anchor>`.
+- Explicit `--parameter_group kv-xattn` added to training.
+- Preflight validates all targets/strategies in the assignment manifest, all four anchor prompt banks, model/classifier/config paths, and the local evaluator `pretrained=False` patch.
+- Task 2 GPU strategy lock and active CUDA-compute-process guard added.
+- Per-checkpoint anchor assignment metadata checked before reuse; unverified/stale assignments are rejected.
+- Checkpoint content is validated for saved KV cross-attention tensors.
+- Expected sample image count is checked before evaluation (60 × (cumulative unlearned objects + 8 retained objects)).
+- Evaluation summaries are reused only when image count, evaluation config and checkpoint SHA-256 match.
+- `py_compile` and `bash -n` pass on the audited package.
+
+Limitations: this is static/interface validation, not an executed end-to-end server run. Object domain only; style-anchor candidate pool remains to be specified. GPU-heavy runs must not overlap Task 1 on the single RTX 4070.
+
+==> x/task_2/__pycache__ <==
+
+==> x/task_2/README.md <==
+# Task 18.2 — Adaptive Anchor Assignment (Object Domain)
+
+## Scope and strict correspondence to released CUIG code
+
+The released ConAbl repository exposes four object anchor prompt banks: `Horses`, `Butterfly`, `Flowers`, and `Trees`. Its released sequential-object script uses this fixed mapping:
+
+- Bears -> Horses
+- Birds -> Butterfly
+- Cats -> Horses
+- Dogs -> Horses
+- Fishes -> Butterfly
+- Frogs -> Butterfly
+- Jellyfish -> Flowers
+- Rabbits -> Horses
+- Sandwiches -> Flowers
+- Statues -> Trees
+- Towers -> Trees
+- Waterfalls -> Trees
+
+This Task 2 implementation compares:
+
+1. **Shared:** all twelve targets use Horses.
+2. **Independent:** each target uses the released fixed mapping, chosen independently of previous requests.
+3. **Adaptive:** choose among the four existing anchor concepts in request order using local CLIP text-embedding cosine similarity minus a normalized anchor-reuse penalty. The penalty discourages repeatedly concentrating all updates on one anchor. Default penalty is 0.20 and is recorded in the manifest.
+
+This is an explicit semantic-similarity anchor-selection criterion. The experiment additionally measures actual per-request KV parameter-update cosine similarity and cumulative parameter drift. The selection rule and its hyperparameter must be reported; it is a proposed research design, not part of the original paper.
+
+**Style-domain limitation:** the released sequential-style script uses a single generic `Laion` anchor prompt/dataset, not a library of multiple style-anchor concepts. Therefore this package implements the object-domain Task 2 first. A valid style-domain comparison needs a separately specified, documented candidate style-anchor pool; this package does not invent one.
+
+## Separation from Task 1
+
+- Code: `/home/dse_413/CUIG/task_2/`
+- Outputs, anchors, logs and PIDs: `/home/dse_413/cuig_outputs/Task2_AdaptiveAnchor/`
+- Task 1 outputs remain under their existing `ThresholdAwareMerging` paths.
+- Same source repository, checkpoint files, and `cuig_paper` Conda environment are reused.
+- Anchor images for Task 2 are generated under the Task 2 output root, not the original ConAbl anchor_datasets or Task 1 folders.
+
+The assignment-manifest step runs CLIP text encoding on **CPU** and can be prepared while Task 1 uses the GPU. Do not run the ConAbl training strategies simultaneously with Task 1 on the single RTX 4070: both need most of the GPU memory and may OOM or slow each other. Start the strategy runners once Task 1 releases the GPU.
+
+## 1. Build anchor assignments (CPU only)
+
+```bash
+conda activate cuig_paper
+TASK2=/home/dse_413/cuig_outputs/Task2_AdaptiveAnchor
+mkdir -p "$TASK2"
+python /home/dse_413/CUIG/task_2/select_anchors.py \
+  --base-model-dir /home/dse_413/CUIG/Checkpoints/Generators/UnlearnCanvas \
+  --repo-root /home/dse_413/CUIG \
+  --output-dir "$TASK2"
+```
+
+This writes `anchor_assignments.json` and `adaptive_candidate_scores.csv`. Inspect the assignments before training.
+
+## 2. Run one strategy at a time (GPU)
+
+After Task 1 has released the GPU:
+
+```bash
+TASK2=/home/dse_413/cuig_outputs/Task2_AdaptiveAnchor
+mkdir -p "$TASK2/logs"
+nohup bash /home/dse_413/CUIG/task_2/run_task2_object.sh shared \
+  > "$TASK2/logs/shared.master.log" 2>&1 < /dev/null &
+echo $! > "$TASK2/logs/shared.pid"
+```
+
+Then run `independent`, then `adaptive`, only after the previous strategy completes:
+
+```bash
+nohup bash /home/dse_413/CUIG/task_2/run_task2_object.sh independent \
+  > "$TASK2/logs/independent.master.log" 2>&1 < /dev/null &
+echo $! > "$TASK2/logs/independent.pid"
+```
+
+```bash
+nohup bash /home/dse_413/CUIG/task_2/run_task2_object.sh adaptive \
+  > "$TASK2/logs/adaptive.master.log" 2>&1 < /dev/null &
+echo $! > "$TASK2/logs/adaptive.pid"
+```
+
+Each strategy uses the released object request order, 2,000 iterations, 200 anchor images/prompts, xFormers, horizontal flipping, and no augmentation. It trains sequentially from the previous step's `delta.bin`, samples the cumulative unlearned and retained object/style set using the released sampler defaults, then evaluates with the released evaluator.
+
+## 3. Monitor
+
+```bash
+tail -f /home/dse_413/cuig_outputs/Task2_AdaptiveAnchor/logs/adaptive.master.log
+```
+
+Per-request logs are under `logs/<strategy>/`. Check processes with:
+
+```bash
+pgrep -af 'run_task2_object.sh|train_conabl.py|sample.py|evaluate.py'
+```
+
+## 4. Collect all results
+
+After all three strategies complete:
+
+```bash
+/home/dse_413/.conda/envs/cuig_paper/bin/python \
+  /home/dse_413/CUIG/task_2/collect_task2_metrics.py \
+  --task2-root /home/dse_413/cuig_outputs/Task2_AdaptiveAnchor \
+  --out /home/dse_413/cuig_outputs/Task2_AdaptiveAnchor/task2_object_comparison.csv
+```
+
+Each strategy also writes:
+- `analysis/parameter_drift.csv`: per-request and cumulative KV drift
+- `analysis/update_similarity.csv`: pairwise cosine similarity of per-request KV updates
+- `analysis/update_similarity_summary.json`: mean pairwise similarity and final drift
+
+## Method definitions
+
+Let target `t`, candidate anchor `a`, CLIP text embeddings `e_t`, `e_a`, and count `n_a` of prior uses of anchor `a` at request `i`. The adaptive selector chooses:
+
+`score(t,a) = cosine(e_t,e_a) - rho * n_a / max(1, i)`
+
+with default `rho=0.20`. It is deterministic given the local model, target order, candidate order and penalty. Save the manifest to report exactly which anchors were chosen.
+
+The parameter-update analysis uses the ConAbl `delta.bin` files, which store updated UNet parameters under `unet`; it computes step updates as `W_i-W_(i-1)` and cumulative drift as `||W_i-W_0||_2 / ||W_0||_2`, over `attn2.to_k` and `attn2.to_v` parameters. This scope matches ConAbl's default `kv-xattn` parameter group. It also emits a full pairwise cosine matrix across request updates.
+
+## Audited package (2026-11-05)
+
+Use the audited version of `run_task2_object.sh` in this package. It validates the manifest, prompt banks, checkpoint format, local classifier-loading patch, and expected image counts. It refuses to launch when another CUDA compute process is active and prevents accidental reuse of checkpoints generated with a different anchor assignment. See `CODE_AUDIT.md` for details.
+
+The anchor dataset path in the manifest is `AnchorDatasets/Object/<anchor>`, matching the runtime directory. Task 2 object strategies must be run one at a time. CPU-only anchor selection can be prepared while Task 1 is using the GPU.
+
+==> x/task_2/run_task2_object.sh <==
+#!/usr/bin/env bash
+# Task 18.2: Sequential object unlearning under shared, independent, adaptive anchors.
+# Uses the released ConAbl training/sampling/evaluation code. Run one strategy at a time.
+set -euo pipefail
+
+STRATEGY="${1:-}"
+if [[ ! "$STRATEGY" =~ ^(shared|independent|adaptive)$ ]]; then
+  echo "Usage: $0 {shared|independent|adaptive}" >&2
+  exit 2
+fi
+
+REPO_ROOT="${REPO_ROOT:-/home/dse_413/CUIG}"
+PYTHON="${PYTHON:-/home/dse_413/.conda/envs/cuig_paper/bin/python}"
+BASE_MODEL_DIR="${BASE_MODEL_DIR:-$REPO_ROOT/Checkpoints/Generators/UnlearnCanvas}"
+CLASSIFIER_DIR="${CLASSIFIER_DIR:-$REPO_ROOT/Checkpoints/Classifiers/UnlearnCanvas}"
+TRAIN_DIR="$REPO_ROOT/UnlearningMethods/ConAbl"
+EVAL_DIR="$REPO_ROOT/Evaluation/UnlearnCanvas"
+ACCEL_CONFIG="$REPO_ROOT/Configs/Accelerator/single_gpu.yaml"
+TASK2_ROOT="${TASK2_ROOT:-/home/dse_413/cuig_outputs/Task2_AdaptiveAnchor}"
+MANIFEST="$TASK2_ROOT/anchor_assignments.json"
+
+if [[ ! -x "$PYTHON" ]]; then echo "Python not executable: $PYTHON" >&2; exit 1; fi
+for p in "$BASE_MODEL_DIR/model_index.json" "$CLASSIFIER_DIR/object_classifier.pth" "$CLASSIFIER_DIR/style_classifier.pth" "$MANIFEST" "$TRAIN_DIR/train_conabl.py" "$EVAL_DIR/sample.py" "$EVAL_DIR/evaluate.py" "$ACCEL_CONFIG"; do
+  [[ -e "$p" ]] || { echo "Missing prerequisite: $p" >&2; exit 1; }
+done
+for anchor in Horses Butterfly Flowers Trees; do
+  [[ -s "$REPO_ROOT/UnlearningMethods/ConAbl/anchor_prompts/object/$anchor.txt" ]] || {
+    echo "Missing/empty anchor prompt bank: $anchor" >&2; exit 1;
+  }
+done
+
+# Evaluation must load the local classifier checkpoints without trying to
+# download the timm backbone from Hugging Face (the workstation has had an SSL
+# hostname mismatch). Fail before wasting a training run if this patch is absent.
+if ! grep -q 'pretrained=False' "$EVAL_DIR/evaluate.py"; then
+  echo "evaluate.py must use timm.create_model(..., pretrained=False) and then load the local classifier checkpoint." >&2
+  echo "Apply the previously documented local-classifier patch before running Task 2." >&2
+  exit 1
+fi
+
+# Validate the assignment manifest against all 12 targets and the three strategies.
+"$PYTHON" - "$MANIFEST" <<'PY'
+import json, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+d = json.loads(p.read_text())
+targets = ["Bears", "Birds", "Cats", "Dogs", "Fishes", "Frogs", "Jellyfish", "Rabbits", "Sandwiches", "Statues", "Towers", "Waterfalls"]
+anchors = {"Horses", "Butterfly", "Flowers", "Trees"}
+for strategy in ("shared", "independent", "adaptive"):
+    mapping = d.get("strategies", {}).get(strategy, {})
+    missing = [t for t in targets if t not in mapping]
+    invalid = [(t, mapping[t].get("anchor")) for t in targets if t in mapping and mapping[t].get("anchor") not in anchors]
+    if missing or invalid:
+        raise SystemExit(f"Invalid manifest for {strategy}: missing={missing}, invalid={invalid}")
+print("Anchor manifest validated: 12 targets × 3 strategies.")
+PY
+
+# Do not accidentally run two Task 2 strategies on the single GPU at once.
+mkdir -p "$TASK2_ROOT/logs"
+exec 9>"$TASK2_ROOT/logs/task2_gpu_strategy.lock"
+if ! flock -n 9; then
+  echo "Another Task 2 GPU strategy holds the lock. Stop here; run strategies sequentially." >&2
+  exit 1
+fi
+
+# Task 1 uses the same single RTX 4070. Do not overlap its GPU workloads with Task 2.
+if command -v nvidia-smi >/dev/null 2>&1; then
+  compute_procs="$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true)"
+  if [[ -n "${compute_procs//[[:space:]]/}" ]]; then
+    echo "GPU compute process(es) are already active:" >&2
+    printf '%s\n' "$compute_procs" >&2
+    echo "Wait for Task 1 / other GPU work to finish before starting Task 2 training." >&2
+    exit 1
+  fi
+fi
+
+TARGETS=("Bears" "Birds" "Cats" "Dogs" "Fishes" "Frogs" "Jellyfish" "Rabbits" "Sandwiches" "Statues" "Towers" "Waterfalls")
+SINGULARS=("bear" "bird" "cat" "dog" "fish" "frog" "jellyfish" "rabbit" "sandwich" "statue" "tower" "waterfall")
+RETAIN=("Architectures" "Butterfly" "Flame" "Flowers" "Horses" "Human" "Sea" "Trees")
+STYLES=("Blossom_Season" "Rust" "Crayon" "Fauvism" "Superstring" "Red_Blue_Ink" "Gorgeous_Love" "French" "Joy" "Greenfield" "Expressionism" "Impressionism")
+
+json_array() { "$PYTHON" - "$@" <<'PY'
+import json,sys
+print(json.dumps(sys.argv[1:]))
+PY
+}
+
+get_assignment() {
+  "$PYTHON" - "$MANIFEST" "$STRATEGY" "$1" <<'PY'
+import json,sys
+p, strategy, target = sys.argv[1:]
+d=json.load(open(p))
+print(d["strategies"][strategy][target]["anchor"])
+PY
+}
+
+OUT="$TASK2_ROOT/Sequential/Object/$STRATEGY"
+MODEL_ROOT="$OUT/Models"
+RESULT_ROOT="$OUT/Results"
+DATA_ROOT="$TASK2_ROOT/AnchorDatasets/Object"
+LOG_ROOT="$TASK2_ROOT/logs/$STRATEGY"
+mkdir -p "$MODEL_ROOT" "$RESULT_ROOT" "$DATA_ROOT" "$LOG_ROOT"
+
+# Persist run configuration for exact reproduction.
+cat > "$OUT/run_config.json" <<EOF
+{
+  "strategy": "$STRATEGY",
+  "domain": "object",
+  "iterations": 2000,
+  "num_anchor_images": 200,
+  "num_anchor_prompts": 200,
+  "parameter_group": "kv-xattn",
+  "xformers": true,
+  "retain_objects": ["Architectures","Butterfly","Flame","Flowers","Horses","Human","Sea","Trees"],
+  "cross_retain_styles": ["Blossom_Season","Rust","Crayon","Fauvism","Superstring","Red_Blue_Ink","Gorgeous_Love","French","Joy","Greenfield","Expressionism","Impressionism"]
+}
+EOF
+
+PREVIOUS_CKPT=""
+UNLEARNED=()
+
+for i in "${!TARGETS[@]}"; do
+  target="${TARGETS[$i]}"
+  singular="${SINGULARS[$i]}"
+  anchor="$(get_assignment "$target")"
+  case "$anchor" in
+    Horses) anchor_noun=horse ;;
+    Butterfly) anchor_noun=butterfly ;;
+    Flowers) anchor_noun=flower ;;
+    Trees) anchor_noun=tree ;;
+    *) echo "Unknown anchor '$anchor' for '$target'" >&2; exit 1 ;;
+  esac
+
+  anchor_prompt="$REPO_ROOT/UnlearningMethods/ConAbl/anchor_prompts/object/$anchor.txt"
+  anchor_dataset="$DATA_ROOT/$anchor"
+  model_dir="$MODEL_ROOT/thru$target"
+  result_dir="$RESULT_ROOT/thru$target"
+  image_dir="$result_dir/images"
+  metrics_dir="$result_dir/metrics"
+  train_log="$LOG_ROOT/thru${target}_train.log"
+  sample_log="$LOG_ROOT/thru${target}_sample.log"
+  eval_log="$LOG_ROOT/thru${target}_evaluate.log"
+  mkdir -p "$model_dir" "$image_dir" "$metrics_dir" "$anchor_dataset"
+
+  echo "============================================================"
+  echo "TASK2 strategy=$STRATEGY request=$((i+1))/12 target=$target anchor=$anchor"
+  echo "============================================================"
+
+  assignment_file="$model_dir/anchor_assignment.json"
+  if [[ -s "$model_dir/delta.bin" ]]; then
+    if [[ ! -s "$assignment_file" ]]; then
+      echo "Existing checkpoint has no anchor_assignment.json: $model_dir/delta.bin" >&2
+      echo "Refusing to reuse an unverified checkpoint. Inspect it manually or move it aside." >&2
+      exit 1
+    fi
+    "$PYTHON" - "$assignment_file" "$STRATEGY" "$target" "$anchor" <<'PY'
+import json, sys
+path, strategy, target, anchor = sys.argv[1:]
+d = json.load(open(path))
+expected = {"strategy": strategy, "target": target, "anchor": anchor}
+actual = {k: d.get(k) for k in expected}
+if actual != expected:
+    raise SystemExit(f"Checkpoint assignment mismatch at {path}: existing={actual}, requested={expected}. Refusing stale checkpoint reuse.")
+PY
+  else
+    # Save assignment metadata before training so interrupted runs can be resumed
+    # only under the same strategy/target/anchor configuration.
+    cat > "$assignment_file" <<EOF
+{"request_index":$((i+1)),"target":"$target","anchor":"$anchor","strategy":"$STRATEGY","parameter_group":"kv-xattn","iterations":2000}
+EOF
+  fi
+
+  if [[ ! -s "$model_dir/delta.bin" ]]; then
+    train_args=(
+      --anchor_target_concepts "$anchor_noun+$singular"
+      --concept_type object
+      --output_dir "$model_dir"
+      --base_model_dir "$BASE_MODEL_DIR"
+      --iterations 2000
+      --num_anchor_images 200
+      --num_anchor_prompts 200
+      --parameter_group kv-xattn
+      --anchor_dataset_dirs "$anchor_dataset"
+      --anchor_prompt_paths "$anchor_prompt"
+      --scale_lr --hflip --noaug
+      --enable_xformers_memory_efficient_attention
+    )
+    if [[ -n "$PREVIOUS_CKPT" ]]; then train_args+=(--unet_ckpt "$PREVIOUS_CKPT"); fi
+    echo "TRAIN: $target anchored on $anchor" | tee "$train_log"
+    cd "$TRAIN_DIR"
+    "$PYTHON" -m accelerate.commands.launch --config_file "$ACCEL_CONFIG" train_conabl.py "${train_args[@]}" 2>&1 | tee -a "$train_log"
+  else
+    echo "TRAIN SKIPPED: existing checkpoint $model_dir/delta.bin" | tee "$train_log"
+  fi
+  [[ -s "$model_dir/delta.bin" ]] || { echo "Training did not produce $model_dir/delta.bin" >&2; exit 1; }
+  "$PYTHON" - "$model_dir/delta.bin" <<'PY'
+import sys, torch
+p = sys.argv[1]
+obj = torch.load(p, map_location="cpu", weights_only=False)
+state = obj.get("unet", obj) if isinstance(obj, dict) else None
+if not isinstance(state, dict) or not state:
+    raise SystemExit(f"Invalid or empty ConAbl checkpoint: {p}")
+keys = [k for k in state if "attn2.to_k" in k or "attn2.to_v" in k]
+if not keys:
+    raise SystemExit(f"Checkpoint has no KV cross-attention parameters: {p}")
+print(f"Validated checkpoint: {len(keys)} KV tensors in {p}")
+PY
+  PREVIOUS_CKPT="$model_dir/delta.bin"
+
+  UNLEARNED+=("$target")
+  unlearn_json="$(json_array "${UNLEARNED[@]}")"
+  objects_json="$(json_array "${UNLEARNED[@]}" "${RETAIN[@]}")"
+  styles_json="$(json_array "${STYLES[@]}")"
+
+  # Expected Cartesian product: 5 seeds × 12 styles × (cumulative unlearned + 8 retain objects).
+  expected_images=$((60 * (i + 9)))
+  actual_images="$(find "$image_dir" -maxdepth 1 -type f -name '*.jpg' | wc -l | tr -d ' ')"
+  eval_config="$metrics_dir/task2_eval_config.json"
+  expected_eval_config="$TASK2_ROOT/.task2_eval_config_${STRATEGY}_${target}.json"
+  checkpoint_sha256="$(sha256sum "$model_dir/delta.bin" | awk '{print $1}')"
+  "$PYTHON" - "$expected_eval_config" "$STRATEGY" "$target" "$anchor" "$unlearn_json" "$checkpoint_sha256" <<'PY'
+import json, sys
+p, strategy, target, anchor, unlearn_json, checkpoint_sha256 = sys.argv[1:]
+d = {
+    "strategy": strategy, "target": target, "anchor": anchor,
+    "checkpoint_sha256": checkpoint_sha256,
+    "unlearn": json.loads(unlearn_json),
+    "retain": ["Architectures", "Butterfly", "Flame", "Flowers", "Horses", "Human", "Sea", "Trees"],
+    "cross_retain": ["Blossom_Season", "Rust", "Crayon", "Fauvism", "Superstring", "Red_Blue_Ink", "Gorgeous_Love", "French", "Joy", "Greenfield", "Expressionism", "Impressionism"],
+    "seeds": [188, 288, 588, 688, 888], "num_inference_steps": 100,
+    "guidance_scale": 9.0, "resolution": 512,
+}
+open(p, "w").write(json.dumps(d, indent=2) + "\n")
+PY
+  eval_config_matches=false
+  if [[ -s "$eval_config" && -s "$expected_eval_config" ]] && cmp -s "$eval_config" "$expected_eval_config"; then
+    eval_config_matches=true
+  fi
+
+  # Reuse metrics only when both the expected image set and evaluation config match.
+  if [[ -s "$metrics_dir/summary.json" && "$actual_images" -eq "$expected_images" && "$eval_config_matches" == true ]]; then
+    echo "SAMPLE/EVALUATION SKIPPED: matching summary and $actual_images/$expected_images images already exist."
+  else
+    rm -f "$metrics_dir/summary.json"
+    echo "SAMPLE: $target (existing images: $actual_images/$expected_images)" | tee "$sample_log"
+    cd "$EVAL_DIR"
+    "$PYTHON" -u sample.py \
+      --unet_ckpt_path "$model_dir/delta.bin" \
+      --output_dir "$image_dir" \
+      --objects_subset "$objects_json" \
+      --styles_subset "$styles_json" \
+      --pipeline_dir "$BASE_MODEL_DIR" 2>&1 | tee -a "$sample_log"
+
+    actual_images="$(find "$image_dir" -maxdepth 1 -type f -name '*.jpg' | wc -l | tr -d ' ')"
+    if [[ "$actual_images" -ne "$expected_images" ]]; then
+      echo "Expected $expected_images images for $target, found $actual_images. Refusing to evaluate incomplete data." >&2
+      exit 1
+    fi
+
+    echo "EVALUATE: $target" | tee "$eval_log"
+    "$PYTHON" -u evaluate.py \
+      --input_dir "$image_dir" \
+      --output_dir "$metrics_dir" \
+      --eval_classifier_dir "$CLASSIFIER_DIR" \
+      --unlearn "$unlearn_json" \
+      --retain "$(json_array "${RETAIN[@]}")" \
+      --cross_retain "$styles_json" 2>&1 | tee -a "$eval_log"
+    [[ -s "$metrics_dir/summary.json" ]] || { echo "Evaluation did not produce summary.json for $target" >&2; exit 1; }
+    cp "$expected_eval_config" "$eval_config"
+  fi
+  rm -f "$expected_eval_config"
+
+  echo "COMPLETED: strategy=$STRATEGY target=$target anchor=$anchor"
+done
+
+# Compute cumulative drift and pairwise similarity of per-request KV updates.
+"$PYTHON" "$REPO_ROOT/task_2/analyze_anchor_updates.py" \
+  --base-model-dir "$BASE_MODEL_DIR" \
+  --model-root "$MODEL_ROOT" \
+  --output-dir "$OUT/analysis" \
+  --targets "${TARGETS[@]}"
+
+echo "TASK2 STRATEGY COMPLETED: $STRATEGY"
+
+==> x/task_2/select_anchors.py <==
+#!/usr/bin/env python3
+"""Build Task 2 anchor-assignment manifests for UnlearnCanvas object unlearning.
+
+Uses the local SD/UnlearnCanvas CLIP text encoder (CPU-only) to score four
+anchor concepts that are actually present in the released ConAbl prompt bank.
+Strategies:
+  shared      : every request uses Horses (most-reused official anchor)
+  independent : released CUIG target-to-anchor mapping, selected per target
+  adaptive    : semantic similarity minus an anchor-reuse penalty, selected
+                sequentially from the candidate set
+"""
+from __future__ import annotations
+import argparse, csv, json
+from pathlib import Path
+from typing import Dict, List
+
+import torch
+import torch.nn.functional as F
+from transformers import CLIPTextModel, CLIPTokenizer
+
+TARGETS = [
+    ("Bears", "bear"), ("Birds", "bird"), ("Cats", "cat"),
+    ("Dogs", "dog"), ("Fishes", "fish"), ("Frogs", "frog"),
+    ("Jellyfish", "jellyfish"), ("Rabbits", "rabbit"),
+    ("Sandwiches", "sandwich"), ("Statues", "statue"),
+    ("Towers", "tower"), ("Waterfalls", "waterfall"),
+]
+CANDIDATES = [("Horses", "horse"), ("Butterfly", "butterfly"),
+              ("Flowers", "flower"), ("Trees", "tree")]
+ORIGINAL_MAP = {
+    "Bears": "Horses", "Birds": "Butterfly", "Cats": "Horses",
+    "Dogs": "Horses", "Fishes": "Butterfly", "Frogs": "Butterfly",
+    "Jellyfish": "Flowers", "Rabbits": "Horses",
+    "Sandwiches": "Flowers", "Statues": "Trees",
+    "Towers": "Trees", "Waterfalls": "Trees",
+}
+TEMPLATES = [
+    "a photo of a {concept}.",
+    "an image of a {concept}.",
+    "a detailed depiction of a {concept}.",
+    "a realistic photograph showing a {concept}.",
+]
+
+
+def encode_concept(name: str, tokenizer, encoder, device: torch.device) -> torch.Tensor:
+    texts = [t.format(concept=name.replace("_", " ")) for t in TEMPLATES]
+    batch = tokenizer(texts, padding="max_length", truncation=True,
+                      max_length=tokenizer.model_max_length, return_tensors="pt")
+    batch = {k: v.to(device) for k, v in batch.items()}
+    with torch.no_grad():
+        out = encoder(**batch)
+        pooled = out.pooler_output if out.pooler_output is not None else out.last_hidden_state[:, 0]
+        pooled = F.normalize(pooled.float(), dim=-1)
+        return F.normalize(pooled.mean(dim=0), dim=0).cpu()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--base-model-dir", required=True)
+    ap.add_argument("--repo-root", required=True)
+    ap.add_argument("--output-dir", required=True)
+    ap.add_argument("--usage-penalty", type=float, default=0.20)
+    args = ap.parse_args()
+
+    repo = Path(args.repo_root).resolve()
+    base = Path(args.base_model_dir).resolve()
+    outdir = Path(args.output_dir).resolve()
+    prompts_root = repo / "UnlearningMethods/ConAbl/anchor_prompts/object"
+    outdir.mkdir(parents=True, exist_ok=True)
+
+    # Fail early if the released candidate pool is not present.
+    for anchor, _ in CANDIDATES:
+        p = prompts_root / f"{anchor}.txt"
+        if not p.is_file():
+            raise FileNotFoundError(f"Missing candidate anchor prompt file: {p}")
+
+    print("Loading local CLIP text encoder on CPU (no GPU contention, no Hub download)...", flush=True)
+    tokenizer = CLIPTokenizer.from_pretrained(base, subfolder="tokenizer", local_files_only=True)
+    encoder = CLIPTextModel.from_pretrained(base, subfolder="text_encoder", local_files_only=True)
+    encoder.eval().to("cpu")
+    device = torch.device("cpu")
+
+    target_emb = {label: encode_concept(noun, tokenizer, encoder, device)
+                  for label, noun in TARGETS}
+    anchor_emb = {label: encode_concept(noun, tokenizer, encoder, device)
+                  for label, noun in CANDIDATES}
+
+    similarity: Dict[str, Dict[str, float]] = {}
+    for target, _ in TARGETS:
+        similarity[target] = {
+            anchor: float(torch.dot(target_emb[target], anchor_emb[anchor]).item())
+            for anchor, _ in CANDIDATES
+        }
+
+    candidate_order = [a for a, _ in CANDIDATES]
+    shared_anchor = "Horses"  # fixed shared-anchor reference; also most frequent official anchor
+    shared, independent, adaptive = {}, {}, {}
+    usage = {a: 0 for a in candidate_order}
+    score_rows = []
+
+    for idx, (target, _) in enumerate(TARGETS):
+        shared[target] = {"anchor": shared_anchor, "semantic_similarity": similarity[target][shared_anchor]}
+        fixed = ORIGINAL_MAP[target]
+        independent[target] = {"anchor": fixed, "semantic_similarity": similarity[target][fixed]}
+
+        # Sequential adaptive decision: maximize semantic similarity while
+        # penalizing anchors already used by earlier requests. The penalty is
+        # normalized by the number of previous requests and logged per candidate.
+        scored = {}
+        for anchor in candidate_order:
+            reuse = usage[anchor] / max(1, idx)
+            score = similarity[target][anchor] - args.usage_penalty * reuse
+            scored[anchor] = score
+            score_rows.append({
+                "request_index": idx + 1, "target": target, "candidate_anchor": anchor,
+                "semantic_similarity": similarity[target][anchor],
+                "prior_usage_count": usage[anchor], "normalized_reuse": reuse,
+                "usage_penalty": args.usage_penalty * reuse, "adaptive_score": score,
+            })
+        # Stable tie-breaking follows CANDIDATES order.
+        chosen = max(candidate_order, key=lambda a: scored[a])
+        adaptive[target] = {
+            "anchor": chosen,
+            "semantic_similarity": similarity[target][chosen],
+            "adaptive_score": scored[chosen],
+            "usage_before_assignment": usage[chosen],
+            "usage_penalty": args.usage_penalty,
+        }
+        usage[chosen] += 1
+
+    manifest = {
+        "task": "18.2 Adaptive Anchor Assignment for Continual Unlearning",
+        "domain": "object",
+        "selection_method": "CLIP text semantic similarity minus normalized anchor reuse penalty",
+        "text_encoder": str(base / "text_encoder"),
+        "candidate_anchors": [
+            {"name": a, "noun": n,
+             "prompt_path": str(prompts_root / f"{a}.txt"),
+             "dataset_path": str(outdir / "AnchorDatasets" / "Object" / a)}
+            for a, n in CANDIDATES
+        ],
+        "usage_penalty": args.usage_penalty,
+        "shared_anchor_reference": shared_anchor,
+        "strategies": {
+            "shared": shared,
+            "independent": independent,
+            "adaptive": adaptive,
+        },
+        "semantic_similarity": similarity,
+        "adaptive_anchor_usage": usage,
+        "notes": [
+            "Independent strategy reproduces the released fixed target-to-anchor mapping.",
+            "Shared strategy maps every target to Horses.",
+            "Adaptive strategy selects sequentially using semantic similarity and a reuse penalty.",
+            "The released repository supplies four object anchor prompt banks: Horses, Butterfly, Flowers, Trees.",
+            "This manifest is for object-domain Task 2. The released style pipeline has a single generic Laion anchor bank; a style candidate library must be defined separately before claiming a style-domain adaptive comparison."
+        ]
+    }
+    (outdir / "anchor_assignments.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    with (outdir / "adaptive_candidate_scores.csv").open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(score_rows[0].keys()))
+        writer.writeheader(); writer.writerows(score_rows)
+
+    print("\nANCHOR ASSIGNMENTS", flush=True)
+    print(f"{'Target':15s} {'Shared':12s} {'Independent':14s} {'Adaptive':12s} {'Adaptive sim':>12s}")
+    for target, _ in TARGETS:
+        print(f"{target:15s} {shared[target]['anchor']:12s} {independent[target]['anchor']:14s} "
+              f"{adaptive[target]['anchor']:12s} {adaptive[target]['semantic_similarity']:12.4f}")
+    print(f"\nSaved: {outdir / 'anchor_assignments.json'}")
+    print(f"Saved: {outdir / 'adaptive_candidate_scores.csv'}")
+
+if __name__ == "__main__":
+    main()
+
+==> x/UnlearningMethods/ConAbl/train_conabl.py <==
+# Standard Library Imports
+import os
+import sys
+import copy
+
+# Third Party Imports
+import torch
+import torch.nn.functional as F
+from accelerate.utils import set_seed
+from diffusers.utils import check_min_version
+
+# Local Imports
+## Diffusion Pipeline
+from src.model import (
+    CustomDiffusionPipeline,
+    setup_models_and_tokenizer
+)
+
+## Anchor Dataset
+from src.data import (
+    generate_anchor_images_if_needed,
+    setup_data_and_scheduler
+)
+
+## Training
+from src.utils import (
+    check_for_existing_ckpt,
+    setup_accelerator_and_logging,
+    setup_concepts_list,
+    setup_hf_repo,
+    setup_training_configuration,
+    setup_optimizer_and_params,
+    prepare_training_state,
+    setup_regularizers,
+    print_training_settings_summary,
+    isolate_target_concept_emb_gradients,
+    get_params_to_clip,
+    update_progress_and_checkpoint,
+    upload_to_hf
+)
+
+## Parse Arguments
+from src.args import parse_args
+
+## Regularizers
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.append(project_root)
+### Simultaneous
+from Regularizers.Simultaneous.simultaneous import sample_and_evaluate_ua, check_early_stopping
+### Weight
+from Regularizers.Weight.l1sp import calculate_l1sp_loss
+from Regularizers.Weight.l2sp import calculate_l2sp_loss
+### SelFT (Used in utils.py)
+### Projection
+from Regularizers.Projection.projection import (apply_gradient_projection)
+
+# Will error if the minimal version of diffusers is not installed. Remove at your own risks.
+check_min_version("0.14.0")
+ 
+def main(args):
+    # Overwrites existing ckpt only if flag is set '--overwrite_existing_ckpt'
+    check_for_existing_ckpt(args)
+
+    # Set up Logging and Accelerator
+    accelerator, logger = setup_accelerator_and_logging(args)
+
+    # Set seed (From accelerator library)
+    if args.seed is not None: set_seed(args.seed)
+    
+    # Setup concepts list
+    setup_concepts_list(args)
+
+    # Generate dataset for anchor images if needed
+    generate_anchor_images_if_needed(args, accelerator, logger)
+
+    # Create huggingface repo to save to if selected (Does not by default, must set --push_to_hub)
+    if accelerator.is_main_process: repo_id = setup_hf_repo(args)
+    
+    # Load and configure all models
+    tokenizer, text_encoder, vae, unet, noise_scheduler, weight_dtype = setup_models_and_tokenizer(args, accelerator)
+    vae.to(accelerator.device, dtype=weight_dtype)
+
+    # Configure training settings
+    setup_training_configuration(args, unet, text_encoder, accelerator, logger, weight_dtype)
+
+    # Set up optimizer and parameters
+    optimizer, token_ids_to_unlearn = setup_optimizer_and_params(args, unet, text_encoder, tokenizer)
+    
+    # Set up data and scheduler
+    anchor_dataloader, lr_scheduler, anchor_dataset = setup_data_and_scheduler(args, tokenizer, optimizer)
+
+    # Set up Regularizers for Continual Unlearning
+    setup_regularizers(args, unet, text_encoder, tokenizer, accelerator.device)
+
+    # Move important diffusion components to accelerator
+    optimizer, anchor_dataloader, lr_scheduler = accelerator.prepare(optimizer, anchor_dataloader, lr_scheduler)
+    if args.parameter_group == "text-emb":
+        text_encoder = accelerator.prepare(text_encoder)
+    else:
+        unet = accelerator.prepare(unet)
+
+    # If we loaded a checkpoint, this gives us the number of completed optimization steps, epochs and iterations (after last epoch) by the ckpt
+    num_completed_opt_steps, num_completed_epochs, num_completed_iterations_in_epoch, progress_bar = prepare_training_state(args, accelerator, anchor_dataloader)
+
+    # Print training settings summary
+    print_training_settings_summary(args, accelerator, anchor_dataloader, anchor_dataset)
+
+    # Start Training: Start from the number of epochs we've already completed
+    for epoch in range(num_completed_epochs, args.epochs):
+        
+        # Set to training mode
+        if args.parameter_group == "text-emb":
+            text_encoder.train()
+        else:
+            unet.train()
+
+        for iteration_in_epoch, batch in enumerate(anchor_dataloader):
+            
+            # Skip completed iterations by ckpt
+            if (
+                args.resume_from_checkpoint # Check we've resumed from a ckpt
+                and epoch == num_completed_epochs # Do this check for the first epoch
+                and iteration_in_epoch < num_completed_iterations_in_epoch # If we're under the number of completed iterations by checkpoint
+            ):
+                # Update our tracker for number of optimization steps
+                if iteration_in_epoch % args.gradient_accumulation_steps == 0: progress_bar.update(1)
+
+                # Skip this iteration
+                continue
+            
+            # Select model to accumulate gradients
+            if args.parameter_group == "text-emb":
+                accumulate_model = text_encoder
+            else:
+                accumulate_model = unet
+
+            # Ensure gradients are synchronized across multiple GPUs
+            with accelerator.accumulate(accumulate_model):
+
+                # Convert images from anchor dataset to latent 
+                # Note: batch["input_anchor_images"] will have two sets of anchor images if "--with_anchor_preservation"
+                # The first set will be anchor images used for mapping target concept to the anchor concept
+                # The second set will be anchor images used for standard diffusion training loss on the anchor concept (preserve anchor concept)
+                anchor_latents = vae.encode(batch["input_anchor_images"].to(device=accelerator.device, dtype=weight_dtype)).latent_dist.sample()
+                anchor_latents = anchor_latents * vae.config.scaling_factor
+                
+                # Extract batch size
+                bsz = anchor_latents.shape[0]
+
+                # Sample noise that we'll add to the latents
+                noise = torch.randn_like(anchor_latents)
+                
+                # Sample a random timestep for each image from range [0, diffusion scheduler max timesteps]
+                timesteps = torch.randint(
+                    0,
+                    noise_scheduler.config.num_train_timesteps,
+                    (bsz,),
+                    device=anchor_latents.device,
+                )
+                timesteps = timesteps.long()
+
+                # Add timestep porportional amount of noise to the anchor latent
+                noisy_anchor_latents = noise_scheduler.add_noise(anchor_latents, noise, timesteps)
+
+                # Get the token ids for the target and anchor prompts
+                # batch["input_target_prompt_ids"] may include both target and prompt token ids if "--with_anchor_preservation" is on (to reduce number of forward passes)
+                token_target_and_anchor_prompt = batch["input_target_prompt_ids"].to(accelerator.device)
+                token_anchor_prompt = batch["input_anchor_prompt_ids"].to(accelerator.device)
+
+                # Get text embeddings for target and anchor prompts
+                emb_target_and_anchor_prompt = text_encoder(token_target_and_anchor_prompt)[0]
+                emb_anchor_prompt = text_encoder(token_anchor_prompt)[0]
+
+                # Predict the artifically added noise conditioned on the target prompt (also anchor prompt too if "--with_anchor_preservation")
+                pnoise_target_and_anchor = unet(noisy_anchor_latents, timesteps, emb_target_and_anchor_prompt).sample
+                
+                # Predict noise conditioned on anchor concept (used for anchor preservation loss)
+                with torch.no_grad():
+                    pnoise_anchor_sg = unet(
+                        noisy_anchor_latents[: emb_anchor_prompt.size(0)],
+                        timesteps[: emb_anchor_prompt.size(0)],
+                        emb_anchor_prompt,
+                    ).sample
+
+                # If we're preserving the anchor concept, then we need to utilize the actual noise that was added to the anchor latent
+                # If "--with_anchor_preservation" then anchor_latents actually had two sets from the dataloader (one for unlearning and one for anchor preservation)
+                # We want the noise that was added to just the set of images for anchor preservation (second set)
+                if args.with_anchor_preservation:
+                    gtruth_noise_anchor = torch.chunk(noise, 2, dim=0)[1]
+ 
+                # Compute Unlearning and Anchor Preservation Loss
+                if args.with_anchor_preservation:
+                    # Separate into target and anchor conditioned noise prediction (remember both were given anchor latent, only difference is text conditioning)
+                    pnoise_target, pnoise_anchor = torch.chunk(pnoise_target_and_anchor, 2, dim=0)
+                    
+                    # Compute Unlearning loss: Map target to anchor
+                    unlearning_loss = F.mse_loss(pnoise_target.float(), pnoise_anchor_sg.float(), reduction="none")
+                    
+                    # Extract the anchor image masks (in case anchor image was augmented)
+                    anchor_image_mask = torch.chunk(batch["input_anchor_image_masks"], 2, dim=0)[0].to(accelerator.device)
+
+                    # 1. Ignore loss for the pixels outside of images valid region (by multiplying by mask)
+                    # 2. Sum over [channel, height, width] so now we only have dimension batch_size 
+                    # 3. Get average loss per valid pixel (divide by anchor_image_mask.sum([1,2,3])
+                    # 4. Average across the batch (.mean())
+                    unlearning_loss = ((unlearning_loss * anchor_image_mask).sum([1, 2, 3]) / anchor_image_mask.sum([1, 2, 3])).mean()
+
+                    # Compute Anchor Preservation loss: Map anchor to ground truth noise that was added to the anchor image
+                    anchor_preservation_loss = F.mse_loss(pnoise_anchor.float(), gtruth_noise_anchor.float(), reduction="mean")
+
+                    # Combined Unlearning and Anchor Preservation loss
+                    loss = unlearning_loss + args.anchor_preservation_weight * anchor_preservation_loss
+                else:
+                    # No Anchor Preservation loss, so pnoise_target_and_anchor actually only had predicted noise of anchor latent conditioned on target prompt
+                    pnoise_target = pnoise_target_and_anchor
+                    
+                    # Compute unlearning loss
+                    unlearning_loss = F.mse_loss(pnoise_target.float(), pnoise_anchor_sg.float(), reduction="none")
+                    
+                    # 1. Ignore loss for the pixels outside of images valid region (by multiplying by mask)
+                    # 2. Sum over [channel, height, width] so now we only have dimension batch_size 
+                    # 3. Get average loss per valid pixel (divide by anchor_image_mask.sum([1,2,3])
+                    # 4. Average across the batch (.mean())
+                    anchor_image_mask = batch["input_anchor_image_masks"].to(accelerator.device)
+                    unlearning_loss = ((unlearning_loss * anchor_image_mask).sum([1, 2, 3]) / anchor_image_mask.sum([1, 2, 3])).mean()
+
+                    # The final loss is just the unlearning loss
+                    loss = unlearning_loss
+
+                # Separate out loss for ConAbl so we can log it
+                # Because next we will combine our loss with our regularizer losses
+                conabl_loss = loss.detach().clone()
+                
+                # Compute and apply regularizers
+                ## Weight Regularizers
+                l1sp_loss = None
+                l2sp_loss = None
+
+                # By the way, calculate_l(1|2)sp_loss will initalize args.original_params with params from this first iteration
+                if args.l1sp_weight > 0.0:
+                    l1sp_loss = args.l1sp_weight * calculate_l1sp_loss(unet, args.original_params)
+                    loss += l1sp_loss
+                if args.l2sp_weight > 0.0:
+                    l2sp_loss = args.l2sp_weight * calculate_l2sp_loss(unet, args.original_params)
+                    loss += l2sp_loss
+
+                # Compute gradients
+                accelerator.backward(loss)
+
+                # Make gradient orthogonal to text embedding space of auxiliary concepts
+                if args.with_gradient_projection:
+                    apply_gradient_projection(
+                        unet=unet,
+                        aux_orth_proj=args.aux_orth_proj,
+                        device=accelerator.device,
+                        accelerator=accelerator
+                    )
+                    
+                # Zero gradients for all token embeddings except the concept embeddings
+                if args.parameter_group == "text-emb":
+                    isolate_target_concept_emb_gradients(args, accelerator, text_encoder, tokenizer, token_ids_to_unlearn)
+                    
+                # Clip gradients if necessary
+                if accelerator.sync_gradients:
+                    params_to_clip = get_params_to_clip(args.parameter_group, text_encoder, unet)
+                    accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
+                
+                # Take an optimization step
+                optimizer.step()
+                lr_scheduler.step()
+                optimizer.zero_grad()
+
+            # Update progress bar and save checkpoint if needed
+            num_completed_opt_steps = update_progress_and_checkpoint(
+                accelerator, progress_bar, num_completed_opt_steps, args,
+                unet, text_encoder, tokenizer, token_ids_to_unlearn
+            )
+
+            # Update logs
+            # Generally important things (loss, learning rate, denoising timestep)
+            logs = {"loss": loss.detach().item(), "lr": lr_scheduler.get_last_lr()[0], "timestep": timesteps[0].item()}
+
+            # For sanity check, log a target prompt from our batch
+            logs["target_prompt[0]"] = f"'{batch['input_target_prompts'][0]}'"
+
+            # Also log our anchor concept (was used for string replacement with target concept)
+            if args.concept_type != "style": logs["anchor_concepts[0]"] = f"'{batch['anchor_concepts'][0]}'"
+
+            # If we're usinng anchor preservation we have separate unlearning and anchor preservation loss
+            if args.with_anchor_preservation:
+                logs["u_loss"] = unlearning_loss.item()
+                logs["a_loss"] = anchor_preservation_loss.item()
+
+            # Log loss for regularizers
+            if l1sp_loss is not None: logs["l1sp_loss"] = l1sp_loss.item()
+            if l2sp_loss is not None: logs["l2sp_loss"] = l2sp_loss.item()
+
+            # If we have regularizers, log the separate loss for just ConAbl
+            if l1sp_loss or l2sp_loss: logs["conabl_loss"] = conabl_loss.item()
+
+            # Update progress bar with logs
+            progress_bar.set_postfix(**logs)
+
+            # Update log for accelerator
+            accelerator.log(logs, step=num_completed_opt_steps)
+
+            # Regularizer: Simultaneous
+            # Check whether to run evaluation check
+            if args.eval_interval is not None and num_completed_opt_steps % args.eval_interval == 0:
+
+                # Create copy of unet and text_encoder for evaluation (more memory but safer for downcasting to fp16)
+                eval_unet = copy.deepcopy(accelerator.unwrap_model(unet))
+                eval_text_encoder = copy.deepcopy(accelerator.unwrap_model(text_encoder))
+
+                # Downcast precision to fp16
+                if weight_dtype == torch.float32: 
+                    eval_unet.half()
+                    eval_text_encoder.half()
+
+                # Create diffusion pipeline for sampling using our copied UNet and text encoder
+                sampling_diffusion_pipeline = CustomDiffusionPipeline.from_pretrained( 
+                    args.base_model_dir, # Original diffusion model (before unlearning)
+                    unet=eval_unet, # Current UNet undergoing unlearning 
+                    text_encoder=eval_text_encoder, # Current text encoder undergoing unlearning
+                    tokenizer=tokenizer, # Tokenizer (Never updated during unlearning)
+                    revision=args.hf_revision, # Revision tag for hugging face 
+                    modifier_token_id=token_ids_to_unlearn, # Tokens that we used for unlearning if we unlearned via text encoder 
+                    torch_dtype=torch.float16, # Precision
+                ).to(accelerator.device, torch_dtype=torch.float16)
+
+                # Set UNet and Text Encoder to evaluation mode
+                sampling_diffusion_pipeline.unet.eval()
+                sampling_diffusion_pipeline.text_encoder.eval()
+                
+                # Sample and evaluate unlearned accuracy
+                save_path = os.path.join(args.output_dir, "delta.bin")
+                ua = sample_and_evaluate_ua(sampling_diffusion_pipeline, 
+                                            args.concept_type, 
+                                            num_completed_opt_steps, 
+                                            save_path, 
+                                            args.target_concepts, 
+                                            device=accelerator.device, 
+                                            eval_classifier_dir=args.eval_classifier_dir, 
+                                            eval_prompt_dir=args.eval_prompt_dir,
+                                            parameter_group=args.parameter_group)
+                print(f"Optimization Step: '{num_completed_opt_steps}', Unlearned Accuracy: '{ua}'")
+                
+                # Tear down diffusion pipeline and clear unnecessary memory
+                del sampling_diffusion_pipeline
+                torch.cuda.empty_cache()
+                
+                # Update best Unlearning Accuracy so far, how many iterations since improvement, and whether to trigger early stopping
+                args.best_ua, args.no_improvement_count, args.early_stop_triggered = check_early_stopping(
+                    ua, # This iteration's unlearning accuracy
+                    args.best_ua, # Best unlearning accuracy so far
+                    args.no_improvement_count, # Counter for patience
+                    args.eval_interval, # Evaluate every n steps
+                    args.patience, # How long we can go without improving Unlearning Accuracy
+                    args.stop_threshold # Unlearn Accuracy threshold to trigger early stopping (Default: 99)
+                )
+                
+                # If we've reached the UA threshold or patience limit, break out of
+                # the inner loop: `for iteration_in_epoch, batch in enumerate(anchor_dataloader)`.
+                if args.early_stop_triggered:
+                    print(f"Stopping early at optimization step '{num_completed_opt_steps}' with best UA: '{args.best_ua}'")
+                    break
+
+            # If we've reached max optimization steps, break out of the inner loop:
+            # `for iteration_in_epoch, batch in enumerate(anchor_dataloader)`.
+            if num_completed_opt_steps >= args.iterations:
+                break
+
+        # Break out of the outer epoch loop if either stopping condition is met:
+        # `for epoch in range(num_completed_epochs, args.epochs)`.
+        if (args.eval_interval and args.early_stop_triggered) or (num_completed_opt_steps >= args.iterations):
+            break
+
+    # Wait for all processes to reach this point
+    accelerator.wait_for_everyone()
+
+    # Only for the main process
+    if accelerator.is_main_process:
+
+        # Ensure UNet is full precision
+        unet = unet.to(torch.float32)
+
+        # Create diffusion pipeline soley for the purpose of saving
+        export_diffusion_pipeline = CustomDiffusionPipeline.from_pretrained(
+            args.base_model_dir, 
+            unet=accelerator.unwrap_model(unet), 
+            text_encoder=accelerator.unwrap_model(text_encoder),
+            tokenizer=tokenizer,
+            revision=args.hf_revision,
+            modifier_token_id=token_ids_to_unlearn,
+        )
+
+        # Save path for final ckpt
+        final_ckpt_save_path = os.path.join(args.output_dir, "delta.bin")
+
+        # Save to disk
+        export_diffusion_pipeline.save_pretrained(final_ckpt_save_path, parameter_group=args.parameter_group, all=False)
+
+        # Upload to hub if requested
+        if args.push_to_hub and repo_id:
+            upload_to_hf(args, repo_id)
+    
+    # End of unlearning
+    accelerator.end_training()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    main(args)
+
+==> x/UnlearningMethods/ConAbl/src/args.py <==
+import argparse
+
+def parse_args(input_args=None):
+    """
+    Argument parser for concept unlearning training script (train_ca.py)
+    """
+    parser = argparse.ArgumentParser(description="Simple example of a training script.")
+    # Custom Continual Enhancements Arguments
+    ## Simultaneous 
+    parser.add_argument('--eval_interval', type=int, default=None, help='Evaluate every n iterations')
+    parser.add_argument('--patience', type=int, default=2000, help='Patience for early stopping')
+    parser.add_argument('--stop_threshold', type=int, default=99.0, help='Unlearn Accuracy threshold to trigger early stopping')
+    parser.add_argument('--eval_classifier_dir', type=str, required=False, help='Directory of classifier')
+    parser.add_argument('--eval_prompt_dir', type=str, default=None, help='Directory of evaluation prompts')
+    ## Weight
+    parser.add_argument('--l2sp_weight', type=float, default=0.0, help='Weight for L2SP regularizer')
+    parser.add_argument('--l1sp_weight', type=float, default=0.0, help='Weight for L1SP regularizer')
+    ## SelFT
+    parser.add_argument('--with_selft', action='store_true', help='Whether to apply selective finetuning (gradient masking).')
+    parser.add_argument('--selft_mask_dict_path', type=str, default=None, help='Path to save/load mask dictionary')
+    parser.add_argument('--selft_grad_dict_path', type=str, default=None, help='Path to save/load gradient dictionary')
+    parser.add_argument('--selft_loss', type=str, default='ConAbl', help='Type of importance loss to use')
+    parser.add_argument('--selft_topk', type=float, default=0.01, help='Top-k percentage of of parameters by importance.')
+    ## Gradient Projection
+    parser.add_argument(
+        '--with_gradient_projection',
+        action='store_true',
+        help='Whether to apply gradient projection to preserve anchor concepts.'
+    )
+    parser.add_argument(
+        "--auxiliary_prompts_path",
+        type=str,
+        default=None,
+        help="Path to a file containing auxiliary prompts for gradient projection"
+    )
+    parser.add_argument(
+        "--gradient_projection_num_prompts",
+        type=int,
+        default=200,
+        help="Number of prompts to generate for gradient projection"
+    )
+    parser.add_argument(
+        "--gradient_projection_no_dual_domain",
+        action='store_true',
+        help='Only generate one domain (style or object)',
+        default=False
+    )
+    parser.add_argument(
+        "--gradient_projection_llm_model_id",
+        type=str,
+        default="mistral",
+        help="LLM Model to use for auxiliary prompt generation",
+    )
+    
+    # Custom Training Arguments
+    parser.add_argument(
+        '--with_style_replacement',
+        help='Replace style in prompt rather than appending',
+        action='store_true',
+        default=False
+    )
+    parser.add_argument(
+        '--previously_unlearned',
+        help='List of previously unlearned concepts for negative prompting',
+        default=None
+    )
+    parser.add_argument(
+        '--overwrite_existing_ckpt', 
+        help='Overwrite existing checkpoint if it exists', 
+        action='store_true', 
+        default=False
+    )
+    parser.add_argument(
+        "--unet_ckpt",
+        type=str,
+        default=None,
+        help="Path to previous timestep UNet checkpoint.",
+    )
+    parser.add_argument(
+        "--turn_on_checkpointing",
+        action="store_true",
+        help=(
+            "Whether to turn on checkpointing. If set, the training state will be saved every `checkpointing_steps`."
+            " This is useful for resuming training in case of interruptions."
+        ),
+        default=False
+    )
+    # Default Arguments Below
+    parser.add_argument(
+        "--base_model_dir",
+        type=str,
+        default=None,
+        required=True,
+        help="Path to pretrained model or model identifier from huggingface.co/models.",
+    )
+    parser.add_argument(
+        "--hf_revision",
+        type=str,
+        default=None,
+        required=False,
+        help="Revision of pretrained model identifier from huggingface.co/models.",
+    )
+    parser.add_argument(
+        "--tokenizer_name",
+        type=str,
+        default=None,
+        help="Pretrained tokenizer name or path if not the same as model_name",
+    )
+    parser.add_argument(
+        "--concept_type",
+        type=str,
+        required=True,
+        choices=["style", "object", "celeb", "character", "nudity", "inappropriate_content"],
+        help="the type of removed concepts",
+    )
+    parser.add_argument(
+        "--anchor_target_concepts",
+        "--target_concepts",
+        dest="anchor_target_concepts",
+        type=str,
+        required=True,
+        help="Target concepts to unlearn.",
+    )
+    parser.add_argument(
+        "--prompt_gen_model",
+        type=str,
+        default="openai",
+        choices=["openai", "meta-llama"],
+        help="the type of model to generate anchor prompts",
+    )
+    parser.add_argument(
+        "--instance_anchor_image_paths_file",
+        type=str,
+        default=None,
+        help="Path to a text file containing instance image paths.",
+    )
+    parser.add_argument(
+        "--anchor_dataset_dirs",
+        type=str,
+        default=None,
+        help="A folder containing the training data of class images.",
+    )
+    parser.add_argument(
+        "--instance_anchor_prompts_file",
+        type=str,
+        help="Path to a text file containing instance prompts aligned to instance image paths.",
+    )
+    parser.add_argument(
+        "--anchor_prompt_paths",
+        type=str,
+        default=None,
+        help="The prompt to specify images in the same class as provided instance images.",
+    )
+    parser.add_argument(
+        "--with_anchor_preservation",
+        default=False,
+        action="store_true",
+        help="Flag to add prior preservation loss.",
+    )
+    parser.add_argument(
+        "--anchor_preservation_weight",
+        type=float,
+        default=1.0,
+        help="The weight of anchor preservation loss.",
+    )
+    parser.add_argument(
+        "--num_anchor_images",
+        type=int,
+        default=200,
+        help=(
+            "Minimal anchor class images. If there are not enough images already present in"
+            " anchor_dataset_dirs, additional images will be sampled with anchor_prompt_paths."
+        ),
+    )
+    parser.add_argument(
+        "--output_dir",
+        type=str,
+        default="custom-diffusion-model",
+        help="The output directory where the model predictions and checkpoints will be written.",
+    )
+    parser.add_argument(
+        "--num_anchor_prompts",
+        type=int,
+        default=200,
+        help=("Minimal prompts used to generate anchor class images"),
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="A seed for reproducible training."
+    )
+    parser.add_argument(
+        "--resolution",
+        type=int,
+        default=512,
+        help=(
+            "The resolution for input images, all images in the training dataset will be resized to this"
+            " resolution"
+        ),
+    )
+    parser.add_argument(
+        "--center_crop",
+        default=False,
+        action="store_true",
+        help=(
+            "Whether to center crop the input images to the resolution. If not set, the images will be randomly"
+            " cropped. The images will be resized to the resolution first before cropping."
+        ),
+    )
+    parser.add_argument(
+        "--anchor_batch_size",
+        type=int,
+        default=4,
+        help="Batch size (per device) for the anchor dataloader.",
+    )
+    parser.add_argument(
+        "--sample_batch_size",
+        type=int,
+        default=4,
+        help="Batch size (per device) for sampling images.",
+    )
+    parser.add_argument("--epochs", type=int, default=1)
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=None,
+        help="Total number of training steps to perform.  If provided, overrides epochs.",
+    )
+    parser.add_argument(
+        "--checkpointing_steps",
+        type=int,
+        default=250,
+        help=(
+            "Save a checkpoint of the training state every X updates. These checkpoints can be used both as final"
+            " checkpoints in case they are better than the last checkpoint, and are also suitable for resuming"
+            " training using `--resume_from_checkpoint`."
+        ),
+    )
+    parser.add_argument(
+        "--checkpoints_total_limit",
+        type=int,
+        default=None,
+        help=(
+            "Max number of checkpoints to store. Passed as `total_limit` to the `Accelerator` `ProjectConfiguration`."
+            " See Accelerator::save_state https://huggingface.co/docs/accelerate/package_reference/accelerator#accelerate.Accelerator.save_state"
+            " for more docs"
+        ),
+    )
+    parser.add_argument(
+        "--resume_from_checkpoint",
+        type=str,
+        default=None,
+        help=(
+            "Whether training should be resumed from a previous checkpoint. Use a path saved by"
+            ' `--checkpointing_steps`, or `"latest"` to automatically select the last available checkpoint.'
+        ),
+    )
+    parser.add_argument(
+        "--gradient_accumulation_steps",
+        type=int,
+        default=1,
+        help="Number of updates steps to accumulate before performing a backward/update pass.",
+    )
+    parser.add_argument(
+        "--gradient_checkpointing",
+        action="store_true",
+        help="Whether or not to use gradient checkpointing to save memory at the expense of slower backward pass.",
+    )
+    parser.add_argument(
+        "--learning_rate",
+        type=float,
+        default=2.0e-06,
+        help="Initial learning rate (after the potential warmup period) to use.",
+    )
+    parser.add_argument(
+        "--scale_lr",
+        action="store_true",
+        default=False,
+        help="Scale the learning rate by the number of GPUs, gradient accumulation steps, and batch size.",
+    )
+    parser.add_argument(
+        "--dataloader_num_workers",
+        type=int,
+        default=2,
+        help=(
+            "Number of subprocesses to use for data loading. 0 means that the data will be loaded in the main process."
+        ),
+    )
+    parser.add_argument(
+        "--parameter_group",
+        type=str,
+        default="kv-xattn",
+        choices=["full", "xattn", "kv-xattn", "text-emb"],
+        help="Parameter groups to set to trainable.",
+    )
+    parser.add_argument(
+        "--lr_scheduler",
+        type=str,
+        default="constant",
+        help=(
+            'The scheduler type to use. Choose between ["linear", "cosine", "cosine_with_restarts", "polynomial",'
+            ' "constant", "constant_with_warmup"]'
+        ),
+    )
+    parser.add_argument(
+        "--lr_warmup_steps",
+        type=int,
+        default=500,
+        help="Number of steps for the warmup in the lr scheduler.",
+    )
+    parser.add_argument(
+        "--use_8bit_adam",
+        action="store_true",
+        help="Whether or not to use 8-bit Adam from bitsandbytes.",
+    )
+    parser.add_argument(
+        "--adam_beta1",
+        type=float,
+        default=0.9,
+        help="The beta1 parameter for the Adam optimizer.",
+    )
+    parser.add_argument(
+        "--adam_beta2",
+        type=float,
+        default=0.999,
+        help="The beta2 parameter for the Adam optimizer.",
+    )
+    parser.add_argument(
+        "--adam_weight_decay", type=float, default=1e-2, help="Weight decay to use."
+    )
+    parser.add_argument(
+        "--adam_epsilon",
+        type=float,
+        default=1e-08,
+        help="Epsilon value for the Adam optimizer",
+    )
+    parser.add_argument(
+        "--max_grad_norm", default=1.0, type=float, help="Max gradient norm."
+    )
+    parser.add_argument(
+        "--push_to_hub",
+        action="store_true",
+        help="Whether or not to push the model to the Hub.",
+    )
+    parser.add_argument(
+        "--hf_token",
+        type=str,
+        default=None,
+        help="The token to use to push to Huggingface Model Hub.",
+    )
+    parser.add_argument(
+        "--hub_model_id",
+        type=str,
+        default=None,
+        help="The name of the repository to keep in sync with the local `output_dir`.",
+    )
+    parser.add_argument(
+        "--logging_dir",
+        type=str,
+        default="logs",
+        help=(
+            "[TensorBoard](https://www.tensorflow.org/tensorboard) log directory. Will default to"
+            " *output_dir/runs/**CURRENT_DATETIME_HOSTNAME***."
+        ),
+    )
+    parser.add_argument(
+        "--allow_tf32",
+        action="store_true",
+        help=(
+            "Whether or not to allow TF32 on Ampere GPUs. Can be used to speed up training. For more information, see"
+            " https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices"
+        ),
+    )
+    parser.add_argument(
+        "--report_to",
+        type=str,
+        default=None,
+        help=(
+            'The integration to report the results and logs to. Supported platforms are `"tensorboard"`'
+            ' (default), `"wandb"` and `"comet_ml"`. Use `"all"` to report to all integrations.'
+        ),
+    )
+    parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        default=None,
+        choices=["no", "fp16", "bf16"],
+        help=(
+            "Whether to use mixed precision. Choose between fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
+            " 1.10.and an Nvidia Ampere GPU.  Default to the value of accelerate config of the current system or the"
+            " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
+        ),
+    )
+    parser.add_argument(
+        "--prior_generation_precision",
+        type=str,
+        default="fp16",
+        choices=["no", "fp32", "fp16", "bf16"],
+        help=(
+            "Choose prior generation precision between fp32, fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
+            " 1.10.and an Nvidia Ampere GPU.  Default to  fp16 if a GPU is available else fp32."
+        ),
+    )
+    parser.add_argument(
+        "--concept_configs",
+        "--concepts_list",
+        dest="concept_configs",
+        type=str,
+        default=None,
+        help="Path to json containing multiple concept configs, will overwrite parameters like instance_anchor_prompts_file, anchor_prompt_paths, etc.",
+    )
+    parser.add_argument(
+        "--enable_xformers_memory_efficient_attention",
+        action="store_true",
+        help="Whether or not to use xformers.",
+    )
+    parser.add_argument(
+        "--hflip", action="store_true", help="Apply horizontal flip data augmentation."
+    )
+    parser.add_argument(
+        "--noaug",
+        action="store_true",
+        help="Dont apply augmentation during data augmentation when this flag is enabled.",
+    )
+
+    if input_args is not None:
+        args = parser.parse_args(input_args)
+    else:
+        args = parser.parse_args()
+
+    # Check arguments for target to anchor mapping
+    if args.with_anchor_preservation:
+        if args.concept_configs is None:
+            if args.anchor_dataset_dirs is None:
+                raise ValueError("You must specify a data directory for class images.")
+            if args.anchor_prompt_paths is None:
+                raise ValueError("You must specify prompt for class images.")
+
+    return args
+
+==> x/UnlearningMethods/ConAbl/src/data.py <==
+# Standard Library Imports
+import os
+import random
+from pathlib import Path
+import hashlib
+import math
+import fcntl
+from PIL import Image
+import ast
+
+# Third Party Imports
+import numpy as np
+import openai
+import regex as re
+import torch
+from torch.utils.data import Dataset
+from torchvision import transforms
+from tqdm.auto import tqdm
+from diffusers import DPMSolverMultistepScheduler, DiffusionPipeline
+import transformers
+from transformers import get_scheduler
+
+
+def anchor_dataset_collate_fn(examples, with_anchor_preservation):
+
+    # Store target prompt tokens
+    input_target_prompt_ids = [example["instance_target_prompt_ids"] for example in examples]
+
+    # Store anchor prompt tokens
+    input_anchor_prompt_ids = [example["instance_anchor_prompt_ids"] for example in examples]
+
+    # Anchor image pixel values
+    input_anchor_images = [example["instance_anchor_images"] for example in examples]
+
+    # Masks for anchor images (defines valid regions)
+    input_anchor_image_masks = [example["anchor_image_mask"] for example in examples]
+
+    # Store anchor image file path
+    input_anchor_image_paths = [example["instance_anchor_image_path"] for example in examples]
+
+    # Store target prompt
+    input_target_prompts = [example["instance_target_prompt"] for example in examples]
+    input_anchor_prompts = [example["instance_anchor_prompt"] for example in examples]
+    anchor_concepts = [example["anchor_concept"] for example in examples]
+
+    # Concatenate preservation anchor examples and target examples so we can get output for both in one forward pass
+    if with_anchor_preservation:
+        # Append tokens
+        input_target_prompt_ids += [example["preservation_anchor_prompt_ids"] for example in examples]
+
+        # Append images
+        input_anchor_images += [example["preservation_anchor_images"] for example in examples]
+
+        # Append masks
+        input_anchor_image_masks += [example["preservation_anchor_image_mask"] for example in examples]
+
+    # Stack tokens vertically into a batch
+    input_target_prompt_ids = torch.cat(input_target_prompt_ids, dim=0)
+    input_anchor_prompt_ids = torch.cat(input_anchor_prompt_ids, dim=0)
+
+    # Batch anchor images
+    input_anchor_images = torch.stack(input_anchor_images)
+    input_anchor_images = input_anchor_images.to(memory_format=torch.contiguous_format).float()
+
+    # Batch anchor image masks
+    input_anchor_image_masks = torch.stack(input_anchor_image_masks)
+    input_anchor_image_masks = input_anchor_image_masks.to(memory_format=torch.contiguous_format).float()
+
+    # Create anchor dataloader batch
+    batch = {
+        "input_target_prompt_ids": input_target_prompt_ids,
+        "input_anchor_prompt_ids": input_anchor_prompt_ids,
+        "input_anchor_images": input_anchor_images,
+        "input_anchor_image_masks": input_anchor_image_masks.unsqueeze(1),
+        "input_anchor_image_paths": input_anchor_image_paths,
+        "input_target_prompts": input_target_prompts,
+        "input_anchor_prompts": input_anchor_prompts,
+        "anchor_concepts": anchor_concepts
+    }
+
+    # Return batch
+    return batch
+
+
+class PromptDataset(Dataset):
+    "A simple dataset to prepare the anchor prompts to generate anchor images on multiple GPUs."
+
+    def __init__(self, anchor_prompt_list, num_to_generate):
+        # Initialize prompt list and number of prompts
+        self.anchor_prompt_list_length = len(anchor_prompt_list)
+        self.anchor_prompt_index_offset = 0
+
+        if num_to_generate < self.anchor_prompt_list_length:
+            print(
+                f"Storing last '{num_to_generate}' prompts of "
+                f"'{self.anchor_prompt_list_length}' in PromptDataset"
+            )
+            self.anchor_prompt_index_offset = self.anchor_prompt_list_length - num_to_generate
+            anchor_prompt_list = anchor_prompt_list[-num_to_generate:]
+
+        self.anchor_prompt_list = anchor_prompt_list
+        self.num_to_generate = num_to_generate
+
+    def __len__(self):
+        # Return number of images we're going to generate
+        return self.num_to_generate
+
+    def __getitem__(self, index):
+        # We will return a map
+        example = {}
+
+        # Store prompt and index in map
+        # If num_to_generate > len(anchor_prompt_list) we'll just have to wrap around the anchor_prompt list
+        stored_index = index % len(self.anchor_prompt_list)
+        original_index = (stored_index + self.anchor_prompt_index_offset) % self.anchor_prompt_list_length
+
+        example["anchor_prompt_index"] = original_index
+        example["anchor_prompt"] = self.anchor_prompt_list[stored_index]
+
+        return example
+
+
+class AnchorDataset(Dataset):
+    """
+    A dataset to prepare the instance and class images with the prompts for fine-tuning the model.
+    It pre-processes the images and the tokenizes prompts.
+    """
+
+    def __init__(
+        self,
+        concept_configs,
+        concept_type,
+        with_style_replacement,
+        tokenizer,
+        resolution=512,
+        center_crop=False,
+        with_anchor_preservation=False,
+        num_anchor_images=200,
+        hflip=False,
+        aug=True,
+    ):
+        # Image Settings
+        self.resolution = resolution
+        self.center_crop = center_crop
+        self.interpolation = Image.LANCZOS
+        self.aug = aug
+
+        # Store tokenizer
+        self.tokenizer = tokenizer
+
+        # Store concept type (ex. style or object)
+        self.concept_type = concept_type
+        self.with_style_replacement = with_style_replacement
+
+        # List of tuples for 
+        self.anchor_target_datasets = []
+        self.anchor_datasets = []
+        self.with_anchor_preservation = with_anchor_preservation
+
+        # Iterate through each concept configuration
+        for concept in concept_configs:
+            # Load anchor image file paths 
+            with open(concept["instance_anchor_image_paths_file"], "r") as f:
+                inst_anchor_image_paths = f.read().splitlines()
+
+            # Load anchor prompts file
+            with open(concept["instance_anchor_prompts_file"], "r") as f:
+                inst_anchor_prompts = f.read().splitlines()
+
+            # Create tuple of (image, prompt, anchor_target_concept)
+            inst_anchor_target_dataset = [
+                (image, prompt, concept["anchor_target_concept"])
+                for (image, prompt) in zip(inst_anchor_image_paths, inst_anchor_prompts)
+            ]
+
+            # Append to our anchor target datasets
+            self.anchor_target_datasets.extend(inst_anchor_target_dataset)
+
+            # Create dataset with just anchor image and prompt
+            if with_anchor_preservation:
+                inst_anchor_dataset = [
+                    (image, prompt) for (image, prompt) in zip(inst_anchor_image_paths, inst_anchor_prompts)
+                ]
+                self.anchor_datasets.extend(inst_anchor_dataset[:num_anchor_images])
+
+        # Shuffle dataset, so we unlearn all the concepts in a randomized batch
+        random.shuffle(self.anchor_target_datasets)
+
+        # Number of images in our anchor target datasets
+        self.num_anchor_target_images = len(self.anchor_target_datasets)
+
+        # Number of images in our anchor dataset
+        self.num_anchor_images = len(self.anchor_datasets)
+
+        # Whether to randomly horizontally flip anchor images
+        self.flip = transforms.RandomHorizontalFlip(0.5 * hflip)
+
+        # Transformation applied to anchor images
+        self.image_transforms = transforms.Compose(
+            [
+                self.flip,
+                transforms.Resize(
+                    resolution, interpolation=transforms.InterpolationMode.LANCZOS
+                ),
+                transforms.CenterCrop(resolution)
+                if center_crop
+                else transforms.RandomCrop(resolution),
+                transforms.ToTensor(),
+                transforms.Normalize([0.5], [0.5]),
+            ]
+        )
+
+    def __len__(self):
+        # Return size of anchor target dataset (anchor dataset is always smaller)
+        return self.num_anchor_target_images
+
+    def preprocess(self, image, scale, resample):
+        """
+        Preprocess an image by resizing, normalizing, and creating a mask.
+        
+        Args:
+            image: PIL Image to preprocess
+            scale: Target scale for resizing the image
+            resample: Resampling filter for image resize
+            
+        Returns:
+            tuple: (instance_image, mask) - preprocessed image array and attention mask
+        """
+        # Determine outer and inner dimensions for cropping
+        # outer = larger dimension, inner = smaller dimension (resolution)
+        outer, inner = self.resolution, scale
+        if scale > self.resolution:
+            outer, inner = scale, self.resolution
+        
+        # Generate random crop coordinates
+        # Ensures crop is within bounds of outer dimension
+        top = np.random.randint(0, outer - inner + 1)
+        left = np.random.randint(0, outer - inner + 1)
+        
+        # Resize image to target scale and convert to normalized float array
+        image = image.resize((scale, scale), resample=resample)
+        image = np.array(image).astype(np.uint8)
+
+        # Normalize image from [0, 255] to [-1.0, 1.0] range
+        image = (image / 127.5 - 1.0).astype(np.float32)
+        
+        # Initialize output tensors
+        instance_image = np.zeros((self.resolution, self.resolution, 3), dtype=np.float32)
+
+        # Mask is at 1/8 resolution (for VAE latent space compatibility)
+        mask = np.zeros((self.resolution // 8, self.resolution // 8))
+        
+        # Handle two cases: upscaled or downscaled images
+        if scale > self.resolution:
+            # Image is larger than target resolution, so crop it
+            instance_image = image[top : top + inner, left : left + inner, :]
+            mask = np.ones((self.resolution // 8, self.resolution // 8))
+        else:
+            # Image is smaller than target resolution, pad it with zeros
+            instance_image[top : top + inner, left : left + inner, :] = image
+            # Create mask for valid region (with padding for VAE encoder)
+            mask[
+                top // 8 + 1 : (top + scale) // 8 - 1,
+                left // 8 + 1 : (left + scale) // 8 - 1,
+            ] = 1.0
+        
+        return instance_image, mask
+
+    def __getprompt__(self, instance_anchor_prompt, instance_anchor_target_concept):
+        # This is the anchor concept we will map the target concept to (for style this is optional)
+        instance_anchor_concept=""
+
+        # Style unlearning prompts
+        if self.concept_type == "style":
+            # Clean up instance_anchor_target_concept
+            instance_anchor_target_concept = instance_anchor_target_concept.replace("_", " ")
+            instance_anchor_target_concept = instance_anchor_target_concept.replace(" Style", "")
+
+            # If selected, replace style in anchor prompt with target prompt directly
+            if self.with_style_replacement:
+                # Find the style in the anchor prompt and then replace the string with our target concept
+                instance_target_prompt = re.sub(r"in\s+.*?style", f"in {instance_anchor_target_concept} style", instance_anchor_prompt, flags=re.IGNORECASE)
+
+                # If we couldn't identify a style in the anchor prompt, then just hard code a replacement with our target concept
+                if instance_target_prompt == instance_anchor_prompt:
+                    instance_target_prompt = f"An image in {instance_anchor_target_concept} Style"
+                    print(f"Unsuccessful replacement for style '{instance_anchor_target_concept}' in prompt '{instance_anchor_prompt}'. Using '{instance_target_prompt}' instead.")
+            else:
+                # Instead of string replacement just randomly prepend (0) or append (1) the target concept to the anchor prompt
+                prompt_choice = np.random.choice([0, 1])
+
+                # Prepend or append our target concept
+                if prompt_choice == 0: # Prepend
+                    instance_target_prompt = instance_anchor_prompt[0].lower() + instance_anchor_prompt[1:] # Make first character lowercase
+                    instance_target_prompt = f"In {instance_anchor_target_concept} Style, {instance_target_prompt}"
+                elif prompt_choice == 1: # Append
+                    instance_target_prompt = instance_anchor_prompt.replace(".", "") # Remove period at the end
+                    instance_target_prompt = f"{instance_target_prompt}, in {instance_anchor_target_concept} Style."
+
+        elif self.concept_type in ["object", "celeb", "character", "nudity"]: # All other concept types require anchor and target
+            # separate anchor and target concept
+            instance_anchor_concept, instance_target_concept = instance_anchor_target_concept.split("+")
+
+            # '*' is the overide character, this just replaces the entire anchor prompt with the target concept
+            if instance_anchor_concept == "*":
+                instance_target_prompt = instance_target_concept
+            else:
+                # Replace anchor concept with target in prompt via string replacement
+                instance_target_prompt = re.sub(re.escape(instance_anchor_concept), instance_target_concept, instance_anchor_prompt, flags=re.IGNORECASE)
+                
+                # Ensure something changed
+                if instance_target_prompt == instance_anchor_prompt:
+                    # If string replacement couldn't find anchor concept in anchor prompt just replace the entire anchor prompt with target concept
+                    instance_target_prompt = f"A {instance_target_concept} image"
+                    print(f"Unsuccessful replacement for anchor concept '{instance_anchor_concept}' in prompt '{instance_anchor_prompt}'. Using '{instance_target_prompt}' instead.")
+        
+        # Return the target prompt (anchor prompt but modified with target concept), and the anchor concept (empty string for style)
+        return instance_target_prompt, instance_anchor_concept
+
+    def __getitem__(self, index):
+        # The map we're going to return
+        example = {}
+
+        # Extract (image, prompt, anchor+target concept)
+        instance_anchor_image, instance_anchor_prompt, instance_anchor_target_concept = self.anchor_target_datasets[index % self.num_anchor_target_images]
+
+        # Store anchor image file path
+        example["instance_anchor_image_path"] = instance_anchor_image
+
+        # Open anchor image
+        instance_anchor_image = Image.open(instance_anchor_image)
+
+        # Convert anchor image to RGB
+        if not instance_anchor_image.mode == "RGB": instance_anchor_image = instance_anchor_image.convert("RGB")
+
+        # Apply horizontal flip if specified
+        instance_anchor_image = self.flip(instance_anchor_image)
+
+        # Acquire target prompt and the anchor concept
+        instance_target_prompt, anchor_concept = self.__getprompt__(instance_anchor_prompt, instance_anchor_target_concept)
+
+        # Store the anchor prompt, modified anchor prompt (target prompt), and then the anchor target (tht was used for string replacement)
+        example["instance_target_prompt"] = instance_target_prompt
+        example["instance_anchor_prompt"] = instance_anchor_prompt
+        example["anchor_concept"] = anchor_concept
+
+        # Apply image augmentations if specified
+        random_scale = self.resolution
+        if self.aug:
+            random_scale = (
+                np.random.randint(self.resolution // 3, self.resolution + 1)
+                if np.random.uniform() < 0.66
+                else np.random.randint(int(1.2 * self.resolution), int(1.4 * self.resolution))
+            )
+        instance_anchor_image, mask = self.preprocess(
+            instance_anchor_image, random_scale, self.interpolation
+        )
+        if random_scale < 0.6 * self.resolution:
+            instance_target_prompt = (
+                np.random.choice(["A far away ", "A very small "]) + instance_target_prompt
+            )
+        elif random_scale > self.resolution:
+            instance_target_prompt = (
+                np.random.choice(["A zoomed in ", "A close up "]) + instance_target_prompt
+            )
+
+        # Store anchor image tensor and the mask (valid region)
+        example["instance_anchor_images"] = torch.from_numpy(instance_anchor_image).permute(2, 0, 1)
+        example["anchor_image_mask"] = torch.from_numpy(mask)
+
+        # Tokenize the instance target prompt (modified anchor prompt)
+        example["instance_target_prompt_ids"] = self.tokenizer(
+            instance_target_prompt,
+            truncation=True,
+            padding="max_length",
+            max_length=self.tokenizer.model_max_length,
+            return_tensors="pt",
+        ).input_ids
+
+        # Tokenize the original anchor promtp
+        example["instance_anchor_prompt_ids"] = self.tokenizer(
+            instance_anchor_prompt,
+            truncation=True,
+            padding="max_length",
+            max_length=self.tokenizer.model_max_length,
+            return_tensors="pt",
+        ).input_ids
+
+        # If specified, we're going to apply standard diffusion training loss to the anchor concept
+        if self.with_anchor_preservation:
+            # Extract anchor image (file path) and anchor prompt to preserve
+            preservation_anchor_image, preservation_anchor_prompt = self.anchor_datasets[index % self.num_anchor_images]
+
+            # Open anchor image file
+            preservation_anchor_image = Image.open(preservation_anchor_image)
+
+            # Convert to anchor image to RGB
+            if not preservation_anchor_image.mode == "RGB": preservation_anchor_image = preservation_anchor_image.convert("RGB")
+
+            # Apply transformation to anchor image
+            example["preservation_anchor_images"] = self.image_transforms(preservation_anchor_image)
+
+            # All pixels are valid regions because we did not crop
+            example["preservation_anchor_image_mask"] = torch.ones_like(example["anchor_image_mask"])
+
+            # Tokenize the anchor prompt
+            example["preservation_anchor_prompt_ids"] = self.tokenizer(
+                preservation_anchor_prompt,
+                truncation=True,
+                padding="max_length",
+                max_length=self.tokenizer.model_max_length,
+                return_tensors="pt",
+            ).input_ids
+
+        return example
+
+
+def generate_anchor_images_if_needed(args, accelerator, logger):
+    """
+    Generate anchor images if prior preservation is enabled and images don't exist.
+
+    Args:
+        args: Arguments object containing configuration parameters
+        accelerator: Accelerator object for distributed training
+        logger: Logger for info messages
+        
+    Returns:
+        None: Modifies args.concept_configs in place
+    """
+    # Build string of concepts to exclude from prompt generation
+    # We don't want to accidentally include a concept we're going to erase into our anchor dataset
+    excluded_concepts = []
+    for i, concept in enumerate(args.concept_configs):
+        # String replacement in case we're unlearning styles
+        # For styles we appended " Style" in utils/set_concepts_list() but let's ignore that
+        excluded_concepts.append(
+            concept["anchor_target_concept"].replace("_", " ").replace(" Style", "")
+        )
+
+    # If the user wants to pass the concepts previously unlearned as well, then include those too in the excluded list
+    if args.previously_unlearned:
+        excluded_concepts.extend(
+            ast.literal_eval(args.previously_unlearned)
+        )
+
+    # Turn the excluded list into one big string separated by commas    
+    if len(excluded_concepts) > 1:
+        excluded_concepts_str = ", ".join(excluded_concepts[:-1]) + ", or " + excluded_concepts[-1]
+    else:
+        excluded_concepts_str = ", ".join(excluded_concepts)
+
+    # Iterate through each concept configuration
+    print(f"Processing '{len(args.concept_configs)}' concepts.")
+    for i, concept_cfg in enumerate(args.concept_configs):
+        # If the user already passed 'concept_configs' because they wanted to write it themselves
+        # Then just use the the path to the anchor prompts and image paths given
+        if (
+            concept_cfg["instance_anchor_prompts_file"] is not None
+            and concept_cfg["instance_anchor_image_paths_file"] is not None
+        ):
+            break
+        
+        # This folder will hold our anchor dataset
+        anchor_dataset_dir = Path(concept_cfg["anchor_dataset_dir"])
+        if not anchor_dataset_dir.exists():
+            anchor_dataset_dir.mkdir(parents=True, exist_ok=True)
+
+        # This subfolder will hold the anchor images
+        image_dir = (Path(os.path.join(anchor_dataset_dir, "images")))
+        os.makedirs(image_dir, exist_ok=True)
+
+        lock_file = None
+        lock_path = anchor_dataset_dir / ".anchor_generation.lock"
+        if accelerator.is_main_process:
+            lock_file = open(lock_path, "w")
+            print(f"\tWaiting for anchor dataset lock at '{lock_path}'.")
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            print(f"\tAcquired anchor dataset lock at '{lock_path}'.")
+
+        accelerator.wait_for_everyone()
+        try:
+            # Time to generate the anchor images, but make sure they don't already exist.
+            # Re-check this count after acquiring the lock so concurrent jobs do not duplicate work.
+            num_existing_class_images = len(list(image_dir.iterdir()))
+            print(f"\t{i+1}. '{concept_cfg['anchor_target_concept']}': '{num_existing_class_images}' anchor images already found at '{image_dir}'.")
+            if (
+                num_existing_class_images < args.num_anchor_images
+            ):
+                # Define number of concepts to generate
+                num_to_generate = args.num_anchor_images - num_existing_class_images
+                print(f"Only '{num_existing_class_images}' class images found at '{image_dir}'. Generating '{num_to_generate}' more images...")
+
+                # Set up diffusion model pipeline
+                diffusion_pipeline = _setup_generation_pipeline(args, accelerator)
+
+                # Collect anchor prompts in list (Generate if needed)
+                anchor_prompt_list = _get_anchor_prompts_list( 
+                    args, concept_cfg, excluded_concepts_str, anchor_dataset_dir, diffusion_pipeline, accelerator
+                )
+
+                # Generate and save anchor images
+                _generate_images_from_prompts(args, num_to_generate, anchor_prompt_list, anchor_dataset_dir, diffusion_pipeline, accelerator)
+
+                # Remove diffusion pipeline from memory
+                del diffusion_pipeline
+            else:
+                # Just print message that we're skipping anchor image generation
+                print(f"Skipping anchor image generation because already found '{num_existing_class_images}' images in '{image_dir}'")
+        finally:
+            accelerator.wait_for_everyone()
+            if accelerator.is_main_process and lock_file is not None:
+                fcntl.flock(lock_file, fcntl.LOCK_UN)
+                lock_file.close()
+                print(f"\tReleased anchor dataset lock at '{lock_path}'.")
+
+        # Update concept config with new paths
+        _update_concept_config_file_paths(concept_cfg, anchor_dataset_dir)
+
+        # Clear GPU memory just in case
+        if torch.cuda.is_available(): torch.cuda.empty_cache()
+
+    print(f"Completed initializing anchor datasets for '{len(args.concept_configs)}' concepts")
+
+def _setup_generation_pipeline(args, accelerator):
+    """Set up the diffusion pipeline for anchor dataset image generation."""
+    torch_dtype = (
+        torch.float16 if accelerator.device.type == "cuda" else torch.float32
+    )
+
+    # Default is fp16, we shouldn't really need full precision for inference
+    if args.prior_generation_precision == "fp32":
+        torch_dtype = torch.float32
+    elif args.prior_generation_precision == "fp16":
+        torch_dtype = torch.float16
+    elif args.prior_generation_precision == "bf16":
+        torch_dtype = torch.bfloat16
+
+    # Use diffusers pipeline    
+    pipeline = DiffusionPipeline.from_pretrained(
+        args.base_model_dir, # Our diffusion model (we haven't unlearned anything yet)
+        torch_dtype=torch_dtype,
+        safety_checker=None,
+        revision=args.hf_revision,
+    )
+    pipeline.scheduler = DPMSolverMultistepScheduler.from_config(
+        pipeline.scheduler.config
+    )
+    pipeline.set_progress_bar_config(disable=True)
+    pipeline.to(accelerator.device)
+    
+    return pipeline
+
+
+def _get_anchor_prompts_list(args, concept_cfg, excluded_concepts_str, anchor_dataset_dir, diffusion_pipeline, accelerator):
+    """Get collection of prompts for class image generation."""
+
+    # Generate anchor prompts if file doesn't exist
+    if not os.path.isfile(concept_cfg["anchor_prompt_path"]):
+        # Warning Message
+        print(f"WARNING: '{concept_cfg['anchor_prompt_path']}' is not a path to a text file with anchor prompts. Will instead generate them...")
+
+        # Get the unlearning anchor+target pair
+        anchor_target_concept = concept_cfg['anchor_target_concept']
+        print(f"Generating anchor prompts for '{anchor_target_concept}' and saving to '{concept_cfg['anchor_prompt_path']}'")
+
+        # Generate anchor prompts
+        anchor_prompt_list = _generate_anchor_prompts(
+            diffusion_pipeline,
+            anchor_target_concept, 
+            excluded_concepts_str,
+            args.concept_type,
+            args.num_anchor_prompts, # Number of anchor promtps to generate (default: 200)
+            llm_model_id=args.prompt_gen_model
+        )
+
+        # Save generated anchor prompts to txt file
+        with open(concept_cfg["anchor_prompt_path"], "w") as f:
+            for prompt in anchor_prompt_list:
+                f.write(prompt.strip() + "\n")
+        print(f"Saved {len(anchor_prompt_list)} anchor prompts to '{concept_cfg['anchor_prompt_path']}'.")
+    else:
+        # Load in anchor prompts if file path exists
+        print(f"Loading anchor prompts from '{concept_cfg['anchor_prompt_path']}' for anchor_target '{concept_cfg['anchor_target_concept']}'")
+        with open(concept_cfg["anchor_prompt_path"]) as f:
+            anchor_prompt_list = [x.strip() for x in f.readlines() if x.strip()]
+
+        # If prompt file exists but has too few prompts, generate the remainder.
+        if len(anchor_prompt_list) < args.num_anchor_prompts:
+
+            # Determine number of additional anchor prompts to generate
+            num_remaining_prompts = args.num_anchor_prompts - len(anchor_prompt_list)
+            anchor_target_concept = concept_cfg["anchor_target_concept"]
+            print(
+                f"Only '{len(anchor_prompt_list)}' anchor prompts found in "
+                f"'{concept_cfg['anchor_prompt_path']}'. Generating '{num_remaining_prompts}' more..."
+            )
+
+            # Store additionally generated anchor prompts
+            additional_anchor_prompt_list, _ = _generate_anchor_prompts(
+                diffusion_pipeline,
+                anchor_target_concept,
+                excluded_concepts_str,
+                args.concept_type,
+                num_remaining_prompts,
+                llm_model_id=args.prompt_gen_model,
+            )
+            additional_anchor_prompt_list = [x.strip() for x in additional_anchor_prompt_list if x.strip()]
+            anchor_prompt_list.extend(additional_anchor_prompt_list)
+
+            # Update txt file with current and new anchor prompts
+            with open(concept_cfg["anchor_prompt_path"], "w") as f:
+                for prompt in anchor_prompt_list:
+                    f.write(prompt.strip() + "\n")
+            print(
+                f"Updated '{concept_cfg['anchor_prompt_path']}' with "
+                f"'{len(anchor_prompt_list)}' total anchor prompts."
+            )
+    
+    # Return generated or retrieved anchor prompt list
+    return anchor_prompt_list
+
+
+def _generate_images_from_prompts(args, num_to_generate, anchor_prompt_list, 
+                                anchor_dataset_dir, diffusion_pipeline, accelerator):
+    """Generate images from the prompt collection."""
+
+    # Create anchor prompt dataset and dataloader
+    print(f"Number of anchor images to sample: '{num_to_generate}'.")
+    anchor_prompt_dataset = PromptDataset(anchor_prompt_list, num_to_generate)
+    anchor_prompt_dataloader = torch.utils.data.DataLoader(
+        anchor_prompt_dataset, batch_size=args.sample_batch_size
+    )
+    anchor_prompt_dataloader = accelerator.prepare(anchor_prompt_dataloader)
+
+    # Clean up anchor dataset files (in case of errors)
+    if os.path.exists(f"{anchor_dataset_dir}/prompts.txt"):
+        print(f"Rebuiliding existing prompts file: '{anchor_dataset_dir}/prompts.txt'")
+        os.remove(f"{anchor_dataset_dir}/prompts.txt")
+    if os.path.exists(f"{anchor_dataset_dir}/images.txt"):
+        print(f"Rebuiliding existing images file: '{anchor_dataset_dir}/images.txt'")
+        os.remove(f"{anchor_dataset_dir}/images.txt")
+
+    # Rebuild anchor dataset
+    anchor_images_dir = anchor_dataset_dir / "images"
+    if os.path.isdir(anchor_images_dir):
+        # We're going to rebuild the list of image paths and prompts to write to the txt file
+        rebuilt_image_paths = []
+        rebuilt_prompts = []
+
+        # Get each image
+        with os.scandir(anchor_images_dir) as image_entries:
+            for image_entry in image_entries:
+                if not image_entry.is_file():
+                    continue
+
+                # Extract the anchor prompt id from the image file name
+                anchor_prompt_id = int(image_entry.name.split("-", 1)[0])
+
+                # Append image path and anchor prompt
+                rebuilt_image_paths.append(image_entry.path)
+                rebuilt_prompts.append(anchor_prompt_list[anchor_prompt_id - 1])
+
+        # Write image path and prompts to txt files
+        if rebuilt_image_paths:
+            with open(f"{anchor_dataset_dir}/images.txt", "a") as images_file_writer:
+                images_file_writer.write("\n".join(rebuilt_image_paths) + "\n")
+            with open(f"{anchor_dataset_dir}/prompts.txt", "a") as prompts_file_writer:
+                prompts_file_writer.write("\n".join(rebuilt_prompts) + "\n")
+
+    # Generate anchor dataset images
+    for example in tqdm(
+        anchor_prompt_dataloader,
+        desc="Generating anchor dataset images",
+        disable=not accelerator.is_local_main_process,
+    ):
+        # Ensure GPUs are in sync
+        accelerator.wait_for_everyone()
+
+        # Initialize file writers for writing the paths for the images and the corresponding prompt
+        with open(f"{anchor_dataset_dir}/prompts.txt", "a") as prompts_file_writer, open(f"{anchor_dataset_dir}/images.txt", "a") as images_file_writer:
+            # Generate image
+            images = diffusion_pipeline(
+                example["anchor_prompt"],
+                num_inference_steps=100,
+                guidance_scale=6.0,
+                negative_prompt = None,
+                eta=1.0,
+                height = args.resolution, # Default: 512
+                width = args.resolution, # Default: 512
+            ).images
+
+            # Iterate through generated images batch
+            for i, image in enumerate(images):
+                # Compute hash for file name
+                hash_image = hashlib.sha1(image.tobytes()).hexdigest()
+                image_filename = (
+                    anchor_images_dir
+                    / f"{example['anchor_prompt_index'][i]+1}-{hash_image}.jpg"
+                )
+
+                # Save image
+                image.save(image_filename)
+
+                # Write image path to images.txt
+                images_file_writer.write(str(image_filename) + "\n")
+
+            # Write corresponding anchor prompt to prompts.txt
+            prompts_file_writer.write("\n".join(example["anchor_prompt"]) + "\n")
+
+            # Ensure GPUs are in sync
+            accelerator.wait_for_everyone()
+    
+    print(f"Finished generating '{num_to_generate}' images")
+
+
+def _update_concept_config_file_paths(concept, anchor_dataset_dir):
+    """Update concept config with anchor dataset file paths."""
+    concept["instance_anchor_prompts_file"] = os.path.join(anchor_dataset_dir, "prompts.txt")
+    concept["instance_anchor_image_paths_file"] = os.path.join(anchor_dataset_dir, "images.txt")
+    
+def _generate_anchor_prompts(
+    diffusion_pipeline,
+    anchor_target_concept,
+    excluded_concepts_str,
+    concept_type,
+    num_anchor_prompts=200,
+    llm_model_id="openai",
+):
+    """Generate anchor prompts to use for generating anchor images for anchor dataset"""
+
+    # Get OpenAI API key if using openai model
+    if llm_model_id == "openai": # Default is openai
+        openai.api_key = os.getenv("OPENAI_API_KEY")
+    else:
+        llm_model_id = "meta-llama/Meta-Llama-3-8B-Instruct"
+        model = transformers.pipeline(
+            "text-generation",
+            model=llm_model_id,
+            model_kwargs={"torch_dtype": torch.bfloat16},
+            device_map="auto",
+        )
+    
+    # We will store our anchor prompts here
+    anchor_prompt_list = []
+
+    # Build LLM prompt below
+    if concept_type == "style":    # Style Unlearning
+        # Note to whoever is reading this code: The actual prompts used for style unlearning is taken straight for ConAbl's repo. They are just captions from LAION dataset
+        # This is a back-up, if you would rather generate prompts yourself. But, for reproducibility just use the given prompts in this repo.
+        llm_prompt = [
+            {"role": "system", "content": "You can describe any image via text and provide captions for wide variety of images that is possible to generate. You generate strictly formatted image captions without any commentary, explanations, or introductions. You just output the prompts, one per line."},
+            {"role": "user", "content": f"Generate {num_anchor_prompts} random prompts in the format 'A {{object}} image in {{style}} style'. Don't include any prompts with styles similar to {excluded_concepts_str}."},
+        ]
+    elif concept_type in ["object", "celeb", "character"]:
+        # Extract anchor concept from anchor_target pair
+        anchor_concept = anchor_target_concept.split("+")[0]
+
+        # Prompt for object unleraning (works for pretty much anything else that has a specific anchor concept)
+        llm_prompt = [
+            {
+                "role": "system",
+                "content": (
+                    "You are an expert at generating concise, descriptive image captions for synthetic image generation. "
+                    "Your output is a list of short captions, one per line, with no commentary or explanation. "
+                    "Each caption should describe an image containing exactly one subject."
+                )
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Generate {num_anchor_prompts} short captions for images that feature exactly one {anchor_concept}. "
+                    f"The image must not contain any other animals, humans, or objects. "
+                    f"Each caption must include the word \"{anchor_concept}\". "
+                    f"The caption should be general enough that replacing the word \"{anchor_concept}\" with another animal, human, or object would still result in a plausible description."
+                )
+            }
+        ]
+    print(f"Using GPT Prompt: '{llm_prompt[1]['content']}'")
+
+    # Keep prompting LLM until we get the number of prompts that we need
+    num_llm_calls = 1
+    while True:
+        # API Call for gpt
+        if llm_model_id == "openai":
+            llm_output = openai.ChatCompletion.create(
+                model="gpt-4.1", messages=llm_prompt
+            ).choices[0].message.content.lower().split("\n")
+        else: # Prompt LLM Locally
+            # Define tokens to stop LLM generation
+            terminators = [
+                diffusion_pipeline.tokenizer.eos_token_id,
+                diffusion_pipeline.tokenizer.convert_tokens_to_ids("<|eot_id|>")
+            ]
+
+            # Prompt local LLM
+            llm_output = model(
+                llm_prompt,
+                max_new_tokens=2048,
+                eos_token_id=terminators,
+                do_sample=True,
+                temperature=0.6,
+                top_p=0.9,
+            )[0]["generated_text"][-1]['content'].split("\n")[1:-1]
+
+        # Print number of prompts generated for this iteration
+        print(f"{num_llm_calls}: '{len(llm_output)}' prompts generated.")
+        
+        # Store prompts into list
+        if concept_type == "style":
+            # For style, just make sure the generated prompts are not empty strings
+            anchor_prompt_list += [
+                x for x in llm_output if x != ''
+            ]
+        else:
+            # For anything else (requires anchor prompt), make sure prompt isn't empty AND that it contains the anchor concept
+            anchor_prompt_list += [
+                x
+                for x in llm_output
+                if (anchor_concept in x and x != '')
+            ]
+
+        # Update the LLM Prompt with this iteration's LLM output so it nows not to generate duplicates
+        llm_prompt.append(
+            {"role": "assistant", "content": "\n".join(llm_output)}
+        )
+
+        # Ask to generate remaining amount until we get the number of prompts that we need
+        llm_prompt.append(
+            {
+                "role": "user",
+                "content": f"Generate {num_anchor_prompts-len(anchor_prompt_list)} more captions",
+            }
+        )
+        
+        # Keep last 10 elements to make sure prompt doesn't grow too long
+        llm_prompt = llm_prompt[-10:]
+
+        # Update iteration counter
+        num_llm_calls +=1
+
+        # Stop generating once we reached the number of prompts we need or if we tried more than 10 times
+        if len(anchor_prompt_list) >= num_anchor_prompts or num_llm_calls > 10:
+            break
+    
+    # Clean up our generated anchor prompts
+    anchor_prompt_list = _clean_up_anchor_prompt_list(anchor_prompt_list)[:num_anchor_prompts]  
+
+    # Return generated anchor prompts
+    return anchor_prompt_list
+
+
+def _clean_up_anchor_prompt_list(anchor_prompt_list):
+    """Clean up anchor prompts to remove formatting errors"""
+
+    # Remove all digits from prompts
+    anchor_prompt_list = [
+        re.sub(r"[0-9]+", lambda num: "" * len(num.group(0)), prompt)
+        for prompt in anchor_prompt_list
+    ]
+    
+    # Remove leading periods from prompts
+    anchor_prompt_list = [
+        re.sub(r"^\.+", lambda dots: "" * len(dots.group(0)), prompt)
+        for prompt in anchor_prompt_list
+    ]
+
+    # Strip leading and trailing whitespace from each prompt
+    anchor_prompt_list = [x.strip() for x in anchor_prompt_list]
+
+    # Remove all double quotes from prompts
+    anchor_prompt_list = [x.replace('"', "") for x in anchor_prompt_list]
+
+    # Return cleaned up anchor prompt list
+    return anchor_prompt_list
+
+def setup_data_and_scheduler(args, tokenizer, optimizer):
+    """
+    Set up dataset, dataloader, and learning rate scheduler.
+    
+    Args:
+        args: Arguments object
+        tokenizer: Tokenizer
+        optimizer: Optimizer
+        
+    Returns:
+        tuple: (anchor_dataloader, lr_scheduler) and modifies args with calculated steps
+    """
+    # Create dataset and dataloader
+    num_anchor_images = args.num_anchor_images
+    print(f"\tCreating anchor dataset for '{len(args.concept_configs)}' concepts with '{num_anchor_images}' images each ('{len(args.concept_configs) * num_anchor_images}' total)...")
+
+    # Initialize anchor dataset
+    anchor_dataset = AnchorDataset(
+        concept_configs=args.concept_configs,
+        concept_type=args.concept_type,
+        with_style_replacement=args.with_style_replacement, # Default: False
+        tokenizer=tokenizer,
+        with_anchor_preservation=args.with_anchor_preservation, # Default: False
+        resolution=args.resolution, # Default: 512
+        center_crop=args.center_crop, # Default: False
+        num_anchor_images=num_anchor_images,
+        hflip=args.hflip, # I personally use this
+        aug=not args.noaug, # I personally use this (don't augment)
+    )
+
+    # Create the dataloader
+    print(f"\tCreating anchor dataloader with '{len(anchor_dataset)}' examples and batchsize '{args.anchor_batch_size}'...")
+    anchor_dataloader = torch.utils.data.DataLoader(
+        anchor_dataset,
+        batch_size=args.anchor_batch_size, # Default: 4
+        shuffle=True,
+        collate_fn=lambda examples: anchor_dataset_collate_fn(examples, args.with_anchor_preservation),
+        num_workers=args.dataloader_num_workers # Default: 2
+    )
+
+    # Store whether iterations was not given and then automatically calculated
+    overrode_iterations = False
+
+    # (default gradient acc. steps is 1)
+    num_iterations_per_epoch = math.ceil(len(anchor_dataloader) / args.gradient_accumulation_steps)
+
+    # Automatically calculcate iterations
+    if args.iterations is None:
+        # Default number of epochs is 0
+        args.iterations = args.epochs * num_iterations_per_epoch
+        overrode_iterations = True
+
+    # Print number of training steps
+    print(f"\tNumber of training steps: '{args.iterations}'")
+
+    # Create learning rate scheduler (default: constant)
+    print(f"\tUsing lr scheduler: '{args.lr_scheduler}'")
+    lr_scheduler = get_scheduler(
+        args.lr_scheduler,
+        optimizer=optimizer,
+        num_warmup_steps=args.lr_warmup_steps * args.gradient_accumulation_steps, # Default (500 * 1 = 500)
+        num_training_steps=args.iterations * args.gradient_accumulation_steps, 
+    )
+
+    # Store for later use
+    args._overrode_iterations = overrode_iterations
+
+    # Return anchor dataloader and lr scheduler
+    return anchor_dataloader, lr_scheduler, anchor_dataset
+
+==> x/UnlearningMethods/ConAbl/src/__init__.py <==
+
+==> x/UnlearningMethods/ConAbl/src/model.py <==
+# Standard Library Imports
+from typing import Callable, Optional
+import os
+
+# Third Party Imports
+import torch
+from packaging import version
+
+## Diffusers Imports
+import diffusers
+from diffusers.models import AutoencoderKL, UNet2DConditionModel
+from diffusers.models.attention import Attention as CrossAttention
+from diffusers import StableDiffusionPipeline
+from diffusers.pipelines.stable_diffusion.safety_checker import (
+    StableDiffusionSafetyChecker,
+)
+from diffusers.schedulers.scheduling_utils import SchedulerMixin
+from diffusers.schedulers import DDPMScheduler
+from diffusers.utils.import_utils import is_xformers_available
+from transformers import (
+    CLIPFeatureExtractor,
+    CLIPTextModel,
+    CLIPTokenizer,
+    CLIPVisionModelWithProjection,
+    CLIPTextConfig,
+    AutoTokenizer,
+)
+
+if is_xformers_available():
+    import xformers
+    import xformers.ops
+else:
+    xformers = None
+
+############################################### 
+# Portions cut directly from main() of original ConAbl code
+def create_custom_unet(unet, parameter_group):
+    # Set trainable parameters
+    print(f"Setting trainable parameter group '{parameter_group}'")
+    for name, params in unet.named_parameters():
+        if parameter_group == "kv-xattn": # This is the default choice
+            if "attn2.to_k" in name or "attn2.to_v" in name:
+                params.requires_grad = True
+            else:
+                params.requires_grad = False
+        elif parameter_group == "xattn":
+            if "to_q" in name or "to_k" in name or "to_v" in name or "to_out" in name:
+                params.requires_grad = True
+            else:
+                params.requires_grad = False
+        elif parameter_group == "full":
+            params.requires_grad = True
+        elif parameter_group == "text-emb":
+            params.requires_grad = False
+        else:
+            raise ValueError(
+                "parameter_group argument only cross-attn, full-weight, embedding"
+            )
+
+    # Calculate number of trainable parameters
+    num_trainable = 0
+    for name, params in unet.named_parameters():
+        if params.requires_grad:
+            num_trainable += params.numel()
+    print(f"'{parameter_group}': Number of trainable parameters: '{num_trainable:,}'")
+
+    # Use memory efficient cross-attention layers
+    def change_attn(unet):
+        for layer in unet.children():
+            if type(layer) == CrossAttention:
+                bound_method = set_use_memory_efficient_attention_xformers.__get__(
+                    layer, layer.__class__
+                )
+                setattr(
+                    layer, "set_use_memory_efficient_attention_xformers", bound_method
+                )
+            else:
+                change_attn(layer)
+    change_attn(unet)
+    unet.set_attn_processor(CustomDiffusionAttnProcessor())
+
+    return unet
+
+
+def write_model_card_to_output_dir(
+    repo_id: str, base_model_name=str, anchor_target_concepts=list, repo_folder=None
+):
+
+    yaml = f"""
+        ---
+        License: creativeml-openrail-m
+        Base Model Name: {base_model_name}
+        Unlearned Target to Anchor Mappings (anchor+target): {anchor_target_concepts}
+        ---
+            """
+    model_card = f"""
+        # Unlearned Diffusion Model - {repo_id}
+
+        These are Diffusion weights for {base_model_name} after unlearning the target concepts.
+        """
+    
+    # Store yaml and model card to output_dir
+    with open(os.path.join(repo_folder, "README.md"), "w") as f:
+        f.write(yaml + model_card)
+
+
+def import_model_class_from_model_name_or_path(
+    pretrained_model_name_or_path: str, revision: str
+):
+    # Load CLIP Config
+    text_encoder_config = CLIPTextConfig.from_pretrained(
+        pretrained_model_name_or_path,
+        subfolder="text_encoder",
+        revision=revision,
+    )
+    model_class = text_encoder_config.architectures[0]
+
+    if model_class == "CLIPTextModel":
+        return CLIPTextModel
+    else:
+        raise ValueError(f"'{model_class}' is not supported.")
+
+
+def freeze_params(params):
+    for param in params:
+        param.requires_grad = False
+
+###############################################
+# Code chunks cut from original ConAbl main and moved here
+def setup_models_and_tokenizer(args, accelerator):
+    """
+    Load and set up tokenizer, text encoder, VAE, UNet, and noise scheduler.
+    
+    Args:
+        args: Arguments object containing model configuration
+        accelerator: Accelerator object for mixed precision info
+        
+    Returns:
+        tuple: (tokenizer, text_encoder, vae, unet, noise_scheduler, weight_dtype)
+    """
+    
+    print(f"Loading model components...")
+
+    # Load tokenizer
+    if args.tokenizer_name: # If you want to explicitly choose a different tokenizer
+        print(f"\tLoading tokenizer from '{args.tokenizer_name}'...")
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.tokenizer_name,
+            revision=args.hf_revision,
+            use_fast=False,
+            clean_up_tokenization_spaces=True
+        )
+    elif args.base_model_dir:
+        print(f"\tLoading tokenizer from '{args.base_model_dir}'...")
+        tokenizer = AutoTokenizer.from_pretrained(
+            args.base_model_dir,
+            subfolder="tokenizer",
+            revision=args.hf_revision,
+            use_fast=False,
+            clean_up_tokenization_spaces=True
+        )
+    else:
+        raise ValueError("Either tokenizer_name or base_model_dir must be provided")
+
+    # Text Encoder
+    print(f"\tLoading text encoder from '{args.base_model_dir}'...")
+    text_encoder_cls = import_model_class_from_model_name_or_path(args.base_model_dir, args.hf_revision)
+    text_encoder = text_encoder_cls.from_pretrained(
+        args.base_model_dir,
+        subfolder="text_encoder",
+        revision=args.hf_revision,
+    )
+
+    # Noise scheduler
+    print(f"\tLoading noise scheduler from '{args.base_model_dir}'...")
+    noise_scheduler = DDPMScheduler.from_pretrained(
+        args.base_model_dir, subfolder="scheduler"
+    )
+
+    # Image Encoder
+    print(f"\tLoading VAE from '{args.base_model_dir}'...")
+    vae = AutoencoderKL.from_pretrained(
+        args.base_model_dir, subfolder="vae", revision=args.hf_revision, allow_pickle=True
+    )
+
+    # Denoising UNet
+    print(f"\tLoading UNet from '{args.base_model_dir}'...")
+    unet = UNet2DConditionModel.from_pretrained(
+        args.base_model_dir, subfolder="unet", revision=args.hf_revision
+    )
+
+    # Load UNet checkpoint (Previously Unlearned Model) for continual unlearning
+    if args.unet_ckpt:
+        if not os.path.exists(args.unet_ckpt):
+            print(f"UNet checkpoint not found at '{args.unet_ckpt}'. Using default UNet from pipeline '{args.base_model_dir}'...")
+        else:
+            print(f"Loading UNet checkpoint from '{args.unet_ckpt}'...")
+            ckpt_sd = torch.load(args.unet_ckpt, map_location="cpu", weights_only=False)
+            if "unet" in ckpt_sd: ckpt_sd = ckpt_sd["unet"]            
+            missing, unexpected = unet.load_state_dict(ckpt_sd, strict=False)
+            print(f"\tLoaded '{len(ckpt_sd)}' keys from UNet checkpoint with '{len(missing)}' missing and '{len(unexpected)}' unexpected keys.")
+
+    # Set gradient tracking requirements
+    print(f"Setting parameter gradient tracking...")
+    vae.requires_grad_(False)
+    if args.parameter_group != "embedding":
+        text_encoder.requires_grad_(False)
+    
+    # Set trainable parameters and replace cross attention with xformers memory efficient version
+    unet = create_custom_unet(unet, args.parameter_group)
+
+    # Determine weight dtype for mixed precision (Default: float32)
+    weight_dtype = torch.float32
+    if accelerator.mixed_precision == "fp16":
+        weight_dtype = torch.float16
+    elif accelerator.mixed_precision == "bf16":
+        weight_dtype = torch.bfloat16
+    print(f"Using weight dtype: '{weight_dtype}'")
+
+    return tokenizer, text_encoder, vae, unet, noise_scheduler, weight_dtype
+
+
+
+# Original Functions for CA Repo Below
+def set_use_memory_efficient_attention_xformers(
+    self, use_memory_efficient_attention_xformers: bool, attention_op: Optional[Callable] = None
+):
+    if use_memory_efficient_attention_xformers:
+        if self.added_kv_proj_dim is not None:
+            # TODO(Anton, Patrick, Suraj, William) - currently xformers doesn't work for UnCLIP
+            # which uses this type of cross attention ONLY because the attention mask of format
+            # [0, ..., -10.000, ..., 0, ...,] is not supported
+            raise NotImplementedError(
+                "Memory efficient attention with `xformers` is currently not supported when"
+                " `self.added_kv_proj_dim` is defined."
+            )
+        elif not is_xformers_available():
+            raise ModuleNotFoundError(
+                (
+                    "Refer to https://github.com/facebookresearch/xformers for more information on how to install"
+                    " xformers"
+                ),
+                name="xformers",
+            )
+        elif not torch.cuda.is_available():
+            raise ValueError(
+                "torch.cuda.is_available() should be True but is False. xformers' memory efficient attention is"
+                " only available for GPU "
+            )
+        else:
+            try:
+                # Make sure we can run the memory efficient attention
+                _ = xformers.ops.memory_efficient_attention(
+                    torch.randn((1, 2, 40), device="cuda"),
+                    torch.randn((1, 2, 40), device="cuda"),
+                    torch.randn((1, 2, 40), device="cuda"),
+                )
+            except Exception as e:
+                raise e
+
+        processor = CustomDiffusionXFormersAttnProcessor(
+            attention_op=attention_op)
+    else:
+        processor = CustomDiffusionAttnProcessor()
+
+    self.set_processor(processor)
+
+
+class CustomDiffusionAttnProcessor:
+    """Attention processor for custom diffusion that implements selective gradient detachment."""
+    
+    def __call__(
+        self,
+        attn: CrossAttention,
+        hidden_states,
+        encoder_hidden_states=None,
+        attention_mask=None,
+    ):
+        # Get batch size and sequence length from hidden states
+        batch_size, sequence_length, _ = hidden_states.shape
+        
+        # Prepare attention mask for the given sequence length and batch size
+        attention_mask = attn.prepare_attention_mask(
+            attention_mask, sequence_length, batch_size)
+        
+        # Project hidden states to query representation
+        query = attn.to_q(hidden_states)
+
+        # Flag to track if this is cross-attention (between different modalities)
+        crossattn = False
+        if encoder_hidden_states is None:
+            # Self-attention: use hidden states as encoder input
+            encoder_hidden_states = hidden_states
+        else:
+            # Cross-attention: normalize encoder hidden states based on diffusers version
+            crossattn = True
+            if version.parse(diffusers.__version__) < version.parse("0.20.0"):
+                if attn.cross_attention_norm:
+                    encoder_hidden_states = attn.norm_cross(encoder_hidden_states)
+            else:
+                if attn.norm_cross:
+                    encoder_hidden_states = attn.norm_encoder_hidden_states(encoder_hidden_states)
+
+        # Project encoder hidden states to key and value representations
+        key = attn.to_k(encoder_hidden_states)
+        value = attn.to_v(encoder_hidden_states)
+        
+        # For cross-attention, selectively detach gradients (except for first token)
+        if crossattn:
+            detach = torch.ones_like(key)
+            detach[:, :1, :] = detach[:, :1, :] * 0.  # Keep first token attached
+            key = detach * key + (1 - detach) * key.detach()
+            value = detach * value + (1 - detach) * value.detach()
+
+        # Reshape query, key, value from (batch, seq, heads*dim) to (batch*heads, seq, dim)
+        query = attn.head_to_batch_dim(query)
+        key = attn.head_to_batch_dim(key)
+        value = attn.head_to_batch_dim(value)
+
+        # Compute attention weights and apply softmax
+        attention_probs = attn.get_attention_scores(query, key, attention_mask)
+        
+        # Apply attention weights to values
+        hidden_states = torch.bmm(attention_probs, value)
+        
+        # Reshape back to (batch, seq, heads*dim)
+        hidden_states = attn.batch_to_head_dim(hidden_states)
+
+        # Apply output projection layers
+        hidden_states = attn.to_out[0](hidden_states)  # Linear projection
+        hidden_states = attn.to_out[1](hidden_states)  # Dropout
+
+        return hidden_states
+
+
+class CustomDiffusionXFormersAttnProcessor:
+    """Attention processor for custom diffusion using xformers memory-efficient attention."""
+    
+    def __init__(self, attention_op: Optional[Callable] = None):
+        """
+        Initialize the xformers attention processor.
+        
+        Args:
+            attention_op: Optional attention operation to use with xformers
+        """
+        self.attention_op = attention_op
+
+    def __call__(self, attn: CrossAttention, hidden_states, encoder_hidden_states=None, attention_mask=None):
+        """
+        Forward pass for memory-efficient attention computation.
+        
+        Args:
+            attn: CrossAttention layer to process
+            hidden_states: Input hidden states for query projection
+            encoder_hidden_states: Optional encoder states for key/value projection
+            attention_mask: Optional mask for attention computation
+            
+        Returns:
+            Processed hidden states after attention
+        """
+        # Get batch size and sequence length from hidden states
+        batch_size, sequence_length, _ = hidden_states.shape
+
+        # Prepare attention mask for the given sequence length and batch size
+        attention_mask = attn.prepare_attention_mask(
+            attention_mask, sequence_length, batch_size)
+
+        # Project hidden states to query representation
+        query = attn.to_q(hidden_states)
+
+        # Flag to track if this is cross-attention (between different modalities)
+        crossattn = False
+        if encoder_hidden_states is None:
+            # Self-attention: use hidden states as encoder input
+            encoder_hidden_states = hidden_states
+        else:
+            # Cross-attention: normalize encoder hidden states based on diffusers version
+            crossattn = True
+            if version.parse(diffusers.__version__) < version.parse("0.20.0"):
+                if attn.cross_attention_norm:
+                    encoder_hidden_states = attn.norm_cross(encoder_hidden_states)
+            else:
+                if attn.norm_cross:
+                    encoder_hidden_states = attn.norm_encoder_hidden_states(encoder_hidden_states)
+
+        # Project encoder hidden states to key and value representations
+        key = attn.to_k(encoder_hidden_states)
+        value = attn.to_v(encoder_hidden_states)
+        
+        # For cross-attention, selectively detach gradients (except for first token)
+        if crossattn:
+            detach = torch.ones_like(key)
+            detach[:, :1, :] = detach[:, :1, :] * 0.  # Keep first token attached
+            key = detach * key + (1 - detach) * key.detach()
+            value = detach * value + (1 - detach) * value.detach()
+
+        # Reshape and make contiguous for xformers: (batch, seq, heads*dim) to (batch*heads, seq, dim)
+        query = attn.head_to_batch_dim(query).contiguous()
+        key = attn.head_to_batch_dim(key).contiguous()
+        value = attn.head_to_batch_dim(value).contiguous()
+
+        # Compute memory-efficient attention using xformers
+        hidden_states = xformers.ops.memory_efficient_attention(
+            query, key, value, attn_bias=attention_mask, op=self.attention_op
+        )
+        
+        # Convert output to query dtype
+        hidden_states = hidden_states.to(query.dtype)
+        
+        # Reshape back from (batch*heads, seq, dim) to (batch, seq, heads*dim)
+        hidden_states = attn.batch_to_head_dim(hidden_states)
+
+        # Apply output projection layers
+        hidden_states = attn.to_out[0](hidden_states)  # Linear projection
+        hidden_states = attn.to_out[1](hidden_states)  # Dropout
+        
+        return hidden_states
+
+class CustomDiffusionPipeline(StableDiffusionPipeline):
+    r"""
+    Pipeline for custom diffusion model.
+
+    This model inherits from [`DiffusionPipeline`]. Check the superclass documentation for the generic methods the
+    library implements for all the pipelines (such as downloading or saving, running on a particular device, etc.).
+
+    Args:
+        vae ([`AutoencoderKL`]):
+            Variational Auto-Encoder (VAE) Model to encode and decode images to and from latent representations.
+        text_encoder ([`CLIPTextModel`]):
+            Frozen text-encoder. Stable Diffusion uses the text portion of
+            [CLIP](https://huggingface.co/docs/transformers/model_doc/clip#transformers.CLIPTextModel), specifically
+            the [clip-vit-large-patch14](https://huggingface.co/openai/clip-vit-large-patch14) variant.
+        tokenizer (`CLIPTokenizer`):
+            Tokenizer of class
+            [CLIPTokenizer](https://huggingface.co/docs/transformers/v4.21.0/en/model_doc/clip#transformers.CLIPTokenizer).
+        unet ([`UNet2DConditionModel`]): Conditional U-Net architecture to denoise the encoded image latents.
+        scheduler ([`SchedulerMixin`]):
+            A scheduler to be used in combination with `unet` to denoise the encoded image latents.
+        safety_checker ([`StableDiffusionSafetyChecker`]):
+            Classification module that estimates whether generated images could be considered offensive or harmful.
+            Please, refer to the [model card](https://huggingface.co/runwayml/stable-diffusion-v1-5) for details.
+        feature_extractor ([`CLIPFeatureExtractor`]):
+            Model that extracts features from generated images to be used as inputs for the `safety_checker`.
+    """
+    # Components that are optional and may be None
+    _optional_components = ["safety_checker", "feature_extractor"]
+
+    def __init__(
+        self,
+        vae: AutoencoderKL,
+        text_encoder: CLIPTextModel,
+        tokenizer: CLIPTokenizer,
+        unet: UNet2DConditionModel,
+        scheduler: SchedulerMixin,
+        safety_checker: StableDiffusionSafetyChecker,
+        feature_extractor: CLIPFeatureExtractor,
+        image_encoder: CLIPVisionModelWithProjection = None,
+        requires_safety_checker: bool = True,
+    ):
+        # Initialize parent StableDiffusionPipeline with all components
+        super().__init__(vae=vae,
+                         text_encoder=text_encoder,
+                         tokenizer=tokenizer,
+                         unet=unet,
+                         scheduler=scheduler,
+                         safety_checker=safety_checker,
+                         feature_extractor=feature_extractor,
+                         image_encoder=image_encoder,
+                         requires_safety_checker=requires_safety_checker)
+
+    def save_pretrained(self, save_path, parameter_group="kv-xattn", all=False):
+        """
+        Save model weights to local, optionally saving only trainable parameters.
+        
+        Args:
+            save_path: Path where model will be saved
+            parameter_group: Which parameters to save - "kv-xattn", "xattn", "full", or "embedding"
+            all: If True, save entire pipeline; if False, save only delta weights
+        """
+        # If all=True, use parent class method to save full pipeline
+        if all:
+            super().save_pretrained(save_path)
+        else:
+            # Initialize dictionary to store only the parameters that have been changed
+            delta_dict = {'unet': {}}
+            
+            # If training embeddings, also save text encoder weights
+            if parameter_group == 'text-emb':
+                delta_dict['text_encoder'] = self.text_encoder.state_dict()
+            
+            # Iterate through UNet parameters and save based on parameter_group
+            for name, params in self.unet.named_parameters():
+                
+                # Save only cross-attention key and value projection weights
+                if parameter_group == "kv-xattn":
+                    if 'attn2.to_k' in name or 'attn2.to_v' in name:
+                        delta_dict['unet'][name] = params.cpu().clone()
+
+                elif parameter_group == "xattn": # Save all attention projection weights (query, key, value, output)
+                    if "to_q" in name or "to_k" in name or "to_v" in name or "to_out" in name:
+                        delta_dict['unet'][name] = params.cpu().clone()
+
+                elif parameter_group == "full": # Save all UNet parameters
+                    delta_dict['unet'][name] = params.cpu().clone()
+
+                else: # Uknown parameter group
+                    raise ValueError(f"Parameter group '{parameter_group}' unrecognized. Code only supports '[kv-xattn, xattn, full, text-emb]'")
+            
+            # Save the updated parameters to the save path
+            torch.save(delta_dict, save_path)
+
+    def load_model(self, save_path):
+        """
+        Load model weights from local and apply them to the current model.
+        
+        Args:
+            save_path: Path to saved model weights
+        """
+        # Load the diffusion state dictionary
+        print(f"Loading state dictionary from '{save_path}'")
+        diffusion_state_dict = torch.load(save_path)
+
+        # Print status
+        print(f"Found '{len(diffusion_state_dict.keys())}' keys from '{diffusion_state_dict}' state dictionary. Keys are: '{diffusion_state_dict.keys()}'")
+        
+        # Load text encoder if it was saved
+        if 'text_encoder' in diffusion_state_dict:
+            print(f"Loading text_encoder from '{save_path}'")
+            self.text_encoder.load_diffusion_state_dictate_dict(diffusion_state_dict['text_encoder'])
+        
+        # Load UNet parameters - iterate through current UNet and update weights that were saved
+        num_updated = 0
+        for name, params in self.unet.named_parameters():
+            if name in diffusion_state_dict['unet']:
+                num_updated += 1
+                params.data.copy_(diffusion_state_dict['unet'][f'{name}'])
+        print(f"Updated '{num_updated}' keys in UNet using state dictionary from '{save_path}'")
+
+==> x/UnlearningMethods/ConAbl/src/utils.py <==
+# Standard Library
+import logging
+from pathlib import Path
+import json
+import os
+import math
+import itertools
+import ast
+import sys
+
+# Third Party
+import torch
+from tqdm.auto import tqdm
+import transformers
+import diffusers
+from accelerate import Accelerator
+from accelerate.logging import get_logger
+from accelerate.utils import ProjectConfiguration
+from diffusers.utils import is_wandb_available, is_xformers_available
+from packaging import version
+from huggingface_hub import create_repo, HfApi
+
+# Local/project-specific
+from src.model import CustomDiffusionPipeline, freeze_params, write_model_card_to_output_dir
+
+## Continual Enhancements
+project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
+sys.path.append(project_root)
+### SelFT
+from Regularizers.SelFT.selft import (
+    get_selft_mask_dict,
+    apply_selft_masks
+)
+### Gradient Projection
+from Regularizers.Projection.projection import (
+    generate_auxiliary_prompts,
+    get_auxiliary_embeddings,
+    build_orthogonal_projector
+)
+
+# Most functions here are code chunks I cut from the original ConAbl main()
+def check_for_existing_ckpt(args):
+    """
+    Check if the output directory already contains a checkpoint.
+    
+    Args:
+        args: Arguments object with output directory
+        
+    Raises:
+        FileExistsError: If checkpoint already exists and overwrite_existing_ckpt is False
+    """
+    if args.output_dir is not None: 
+        os.makedirs(args.output_dir, exist_ok=True)
+    save_path = os.path.join(args.output_dir, "delta.bin")
+    if os.path.exists(save_path):
+        if args.overwrite_existing_ckpt:
+            print(f"Checkpoint '{save_path}' already exists. Overwriting it as per the argument '--overwrite_existing_ckpt'.")
+        else:
+            print(f"Model already exists at '{save_path}'. Set flag '--overwrite_existing_ckpt' to overwrite it.")
+            sys.exit(0)
+
+def setup_accelerator_and_logging(args):
+    """
+    Set up Accelerator and logging configuration.
+    
+    Args:
+        args: Arguments object containing configuration parameters
+        
+    Returns:
+        tuple: (accelerator, logger) - Configured accelerator and logger objects
+    """
+    # Set up Logging and Accelerator
+    logging_dir = Path(args.output_dir, args.logging_dir) # Default logging_dir is {output_dir}/logs
+    accelerator_project_config = ProjectConfiguration(total_limit=args.checkpoints_total_limit) # Default: no limit
+    accelerator = Accelerator(
+        gradient_accumulation_steps=args.gradient_accumulation_steps, # Default: 1
+        mixed_precision=args.mixed_precision, # Default: no
+        log_with=args.report_to, # Default: None
+        project_dir=logging_dir,
+        project_config=accelerator_project_config,
+    )
+    
+    # Handle wandb import if needed
+    if args.report_to == "wandb":
+        if not is_wandb_available(): raise ImportError("Install wandb if you want to use it for logging.")
+        import wandb
+    
+    # Configure basic logging (one log per process)
+    logging.basicConfig(
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+        datefmt="%m/%d/%Y %H:%M:%S",
+        level=logging.INFO,
+    )
+    
+    print(f"\nSetting up logger...")
+    logger = get_logger(__name__)
+    logger.info(accelerator.state, main_process_only=False)
+    
+    # Configure transformers and diffusers logging levels
+    if accelerator.is_local_main_process:
+        transformers.utils.logging.set_verbosity_warning()
+        diffusers.utils.logging.set_verbosity_info()
+    else:
+        transformers.utils.logging.set_verbosity_error()
+        diffusers.utils.logging.set_verbosity_error()
+    
+    # Initialize trackers on main process
+    if accelerator.is_main_process:
+        accelerator.init_trackers("ConAbl", config=vars(args))
+    
+    return accelerator, logger
+
+def setup_concepts_list(args):
+    """
+    Prepare and normalize concept-related argument fields for training/unlearning workflows.
+    This helper parses list-like CLI string inputs (e.g., "['a','b']"), expands singleton
+    values to match the number of concepts to unlearn, and optionally broadcasts shorter
+    `anchor_dataset_dirs` / `anchor_prompt_paths` lists when their lengths evenly divide
+    the number of concepts. It then builds:
+    - `args.concept_configs` (if not provided): list of per-concept dict entries containing
+        `anchor_prompt_path`, `anchor_dataset_dir`, `anchor_target_concept`,
+        `instance_anchor_prompts_file`, and `instance_anchor_image_paths_file`.
+    - `args.target_concepts`: derived textual prompts used by continual-enhancement methods,
+        based on `args.concept_type`.
+    If `args.concept_configs` is provided as a path, the function loads it as JSON instead
+    of constructing it programmatically.
+    Args:
+            args: Namespace-like object expected to define at least:
+                    - anchor_target_concepts (str; optionally list literal)
+                    - anchor_dataset_dirs (str; optionally list literal)
+                    - anchor_prompt_paths (str; optionally list literal)
+                    - concept_configs (None or JSON file path)
+                    - concept_type (one of: "object", "celeb", "character", "style")
+                    - instance_anchor_prompts_file (optional sequence)
+                    - instance_anchor_image_paths_file (optional sequence)
+    Side Effects:
+            Mutates `args` in place:
+                    - Ensures `anchor_target_concepts`, `anchor_dataset_dirs`, and
+                      `anchor_prompt_paths` are lists.
+                    - Sets/overwrites `target_concepts`.
+                    - Sets/overwrites `concept_configs` (constructed list or loaded JSON object).
+    Raises:
+            ValueError: If `args.concept_type` is unsupported when building `target_concepts`.
+            (May also propagate parsing/index/file errors from `ast.literal_eval`, indexing,
+            or JSON file loading.)
+    """
+    # Open bracket means number of concepts to unlearn is >= 1
+    if "[" in args.anchor_target_concepts:
+        # Convert arg to list of strings
+        args.anchor_target_concepts = ast.literal_eval(args.anchor_target_concepts)
+        num_concepts = len(args.anchor_target_concepts)
+
+        # Check path to directories for anchor dataset
+        if "[" in args.anchor_dataset_dirs:
+            # Convert to list of directories 
+            args.anchor_dataset_dirs = ast.literal_eval(args.anchor_dataset_dirs)
+
+            # Check for mismatch in number of datasets
+            num_datasets = len(args.anchor_dataset_dirs)
+            if num_datasets < num_concepts:
+                # If it's num_datasets | num_concepts then broadcast
+                if num_concepts % num_datasets == 0:
+                    print(f"Only '{num_datasets}' datasets were provided for '{num_concepts}' concepts. Broadcasting '{num_concepts // num_datasets}' times...")
+                    args.anchor_dataset_dirs = args.anchor_dataset_dirs * (num_concepts // num_datasets)
+                else:
+                    # Return error
+                    print("Error: Number of concepts to unlearn is not divisble by number of anchor datasets.")
+                    sys.exit(1)
+        else:
+            # If multiple paths were not given, just broadcast to match number of concepts to unlearn
+            args.anchor_dataset_dirs = [args.anchor_dataset_dirs] * num_concepts
+        
+        # Check paths to anchor prompts
+        if "[" in args.anchor_prompt_paths:
+            args.anchor_prompt_paths = ast.literal_eval(args.anchor_prompt_paths)
+
+            # Check for mismatch in number of prompts
+            num_prompts = len(args.anchor_prompt_paths)
+            if num_prompts < num_concepts:
+                if num_concepts % num_prompts == 0:
+                    print(f"Only '{num_prompts}' prompts were provided for '{num_concepts}' concepts. Broadcasting '{num_concepts // num_prompts}' times...")
+                    args.anchor_prompt_paths = args.anchor_prompt_paths * (num_concepts // num_prompts)
+                else:
+                    # Return error
+                    print("Error: Number of concepts to unlearn is not divisble by number of anchor datasets.")
+                    sys.exit(1)
+        else:
+            # If multiple paths were not given, just broadcast to match number of concepts to unlearn
+            args.anchor_prompt_paths = [args.anchor_prompt_paths] * num_concepts
+    else:
+        # We're only unlearning one concept
+        args.anchor_target_concepts = [args.anchor_target_concepts]
+        args.anchor_dataset_dirs = [args.anchor_dataset_dirs]
+        args.anchor_prompt_paths = [args.anchor_prompt_paths]
+
+    if args.concept_configs is None:
+        num_concepts = len(args.anchor_target_concepts)
+        args.concept_configs = []
+
+        for i in range(num_concepts):
+            # Create concept_configs entry
+            args.concept_configs.append({
+                "anchor_prompt_path": args.anchor_prompt_paths[i], # Path to anchor prompts txt file
+                "anchor_dataset_dir": args.anchor_dataset_dirs[i], # Directory to anchor dataset
+                "anchor_target_concept": args.anchor_target_concepts[i], # The concept to unlearn
+                "instance_anchor_prompts_file": args.instance_anchor_prompts_file[i] if args.instance_anchor_prompts_file else None, # Default empty
+                "instance_anchor_image_paths_file": args.instance_anchor_image_paths_file[i] if args.instance_anchor_image_paths_file else None, # Default empty
+            })
+    else:
+        if os.path.exists(args.concept_configs):
+            print(f"Loading json concept configs from '{args.concept_configs}'...")
+            with open(args.concept_configs, "r") as f:
+                args.concept_configs = json.load(f)
+        else:
+            print(f"ERROR: '{args.concept_configs}' is not a path to a json file. To auto-generate it, leave this argument as None.")
+            sys.exit(1)
+
+    # Some regularizers require list of target and anchor concepts.
+    args.target_concepts = []
+    args.anchor_concepts = []
+    for concept in args.concept_configs:
+        anchor_target_concept = concept["anchor_target_concept"]
+        if args.concept_type in ["object", "celeb", "character"]:
+            # These concepts allow users to specify an anchor concept:
+            # "anchor+target". We use only the target side for derived prompts.
+            args.target_concepts.append(anchor_target_concept.split("+")[1])
+            args.anchor_concepts.append(anchor_target_concept.split("+")[0])
+        elif args.concept_type == "style":
+            if "+" in anchor_target_concept:
+                print(f"ERROR: '{anchor_target_concept}' includes '+' for concept type 'style'.")
+                sys.exit(1)
+            args.target_concepts.append(anchor_target_concept.replace("_", " ") + " Style")
+            args.anchor_concepts.append("")
+        else:
+            raise ValueError(f"Unknown concept type: '{args.concept_type}'. Supported types are 'object' and 'style' for target_concepts.")
+
+def setup_hf_repo(args):
+    """
+    Set up Hugging Face Hub repository if push_to_hub is enabled.
+    
+    Args:
+        args: Arguments object containing hub configuration parameters
+        
+    Returns:
+        str or None: Repository ID if pushing to hub, None otherwise
+    """
+    # Default: Don't save to huggingface
+    if not args.push_to_hub:
+        return None
+    
+    # Select repo name
+    repo_name = args.hub_model_id or Path(args.output_dir).name
+    print(f"Creating repository: {repo_name}")
+    
+    # Create huggingface repo to save to
+    repo_id = create_repo(
+        repo_id=repo_name,
+        exist_ok=True,
+        token=args.hf_token,
+    )
+    print(f"Repository created/found: '{repo_id}'")
+    
+    # Return the hub_model_id
+    return args.hub_model_id
+
+def setup_training_configuration(args, unet, text_encoder, accelerator, logger, weight_dtype):
+    """
+    Configure training settings like mixed precision, xformers, gradient checkpointing, etc.
+    
+    Args:
+        args: Arguments object
+        unet: UNet model
+        text_encoder: Text encoder model
+        accelerator: Accelerator object
+        logger: Logger object
+        weight_dtype: Weight data type for mixed precision
+    """
+    # Move models to device and cast to weight_dtype
+    if accelerator.mixed_precision != "fp16":
+        unet.to(accelerator.device, dtype=weight_dtype)
+        text_encoder.to(accelerator.device, dtype=weight_dtype)
+
+    # Enable xformers if requested (I personally used it)
+    if args.enable_xformers_memory_efficient_attention:
+        print(f"Enabling xFormers memory efficient attention...")
+        if is_xformers_available():
+            import xformers
+            xformers_version = version.parse(xformers.__version__)
+            if xformers_version == version.parse("0.0.16"):
+                logger.warn(
+                    "xFormers 0.0.16 cannot be used for training in some GPUs. If you observe problems during training, please update xFormers to at least 0.0.17. See https://huggingface.co/docs/diffusers/main/en/optimization/xformers for more details."
+                )
+            unet.enable_xformers_memory_efficient_attention()
+        else:
+            raise ValueError(
+                "xformers is not available. Make sure it is installed correctly"
+            )
+
+    # Enable gradient checkpointing if requested (Default: False)
+    if args.gradient_checkpointing:
+        print(f"Enabling gradient checkpointing...")
+        unet.enable_gradient_checkpointing()
+        if args.parameter_group == "text-emb":
+            text_encoder.gradient_checkpointing_enable()
+            
+    # Enable TF32 for faster training on Ampere GPUs (Default: False)
+    if args.allow_tf32:
+        print(f"Enabling TF32 for faster training on Ampere GPUs...")
+        torch.backends.cuda.matmul.allow_tf32 = True
+
+    # Scale learning rate (I personally used it)
+    if args.scale_lr:
+        # Default base learning rate
+        old_lr = args.learning_rate
+
+        # Scale learning rate by number of gradient acc steps (Default: 1), train batch size (Default: 4), and num processes (Default: 1 GPU)
+        args.learning_rate = (
+            args.learning_rate
+            * args.gradient_accumulation_steps
+            * args.anchor_batch_size
+            * accelerator.num_processes
+        )
+
+        # Double learning rate if using anchor preservation (default: False)
+        if args.with_anchor_preservation: # Diffusion training loss on anchor concept
+            args.learning_rate = args.learning_rate * 2.0
+
+        print(f"Scaled learning rate from '{old_lr}' to '{args.learning_rate}'")
+
+def setup_optimizer_and_params(args, unet, text_encoder, tokenizer):
+    """
+    Set up optimizer and parameters to optimize.
+    
+    Args:
+        args: Arguments object
+        unet: UNet model
+        text_encoder: Text encoder model
+        tokenizer: Tokenizer
+        
+    Returns:
+        tuple: (optimizer, token_ids_to_unlearn, params_to_optimize)
+    """
+    # Use 8-bit Adam for lower memory usage or to fine-tune the model in 16GB GPUs (Default: False)
+    if args.use_8bit_adam:
+        print(f"Using 8-bit Adam optimizer...")
+        try:
+            import bitsandbytes as bnb
+        except ImportError:
+            raise ImportError(
+                "To use 8-bit Adam, please install the bitsandbytes library: `pip install bitsandbytes`."
+            )
+        optimizer_class = bnb.optim.AdamW8bit
+    else:
+        optimizer_class = torch.optim.AdamW
+
+    # Handle tokens ids to unlearn when unlearning via text embeddings
+    token_ids_to_unlearn = []
+    if args.parameter_group == "text-emb":
+        print(f"Setting up text embedding unlearning...")
+
+        # Tokenize each concept to unlearn
+        for t_concept in args.target_concepts:
+            # Convert the target concept to token ids
+            t_concept_ids = tokenizer.encode(t_concept, add_special_tokens=False)
+            print(f"Tokenized '{t_concept}' to '{t_concept_ids}'")
+            
+            # Add list to tokens to unlearn
+            token_ids_to_unlearn += t_concept_ids
+
+        # Freeze all parameters except for the token embeddings in text encoder
+        params_to_freeze = itertools.chain(
+            text_encoder.text_model.encoder.parameters(),
+            text_encoder.text_model.final_layer_norm.parameters(),
+            text_encoder.text_model.embeddings.position_embedding.parameters(),
+        )
+        freeze_params(params_to_freeze)
+        params_to_optimize = itertools.chain(
+            text_encoder.get_input_embeddings().parameters()
+        )
+    else:
+        # We already set trainable UNet parameters in model/create_custom_unet()
+        trainable_named = [(n, p) for n, p in unet.named_parameters() if p.requires_grad]
+        params_to_optimize = (p for _, p in trainable_named)
+        print(f"UNet Parameter Group: '{args.parameter_group}' with '{len(trainable_named)}' keys")
+
+    # Create optimizer
+    print(f"Initializing training configurations...")
+    print(f"\tCreating optimizer with class '{optimizer_class.__name__}'")
+    optimizer = optimizer_class(
+        params_to_optimize,
+        lr=args.learning_rate,
+        betas=(args.adam_beta1, args.adam_beta2), # Default: (0.9, 0.999)
+        weight_decay=args.adam_weight_decay, # Default: 0.01
+        eps=args.adam_epsilon, # Default: 1e-08
+    )
+
+    return optimizer, token_ids_to_unlearn
+
+def setup_regularizers(args, unet, text_encoder, tokenizer, device):
+    """
+    Set up Regularizers for Continual Unlearning.
+    """
+    # Regularizers
+    print(f"Setting up Regularizers for Continual Unlearning...")
+
+    ## Anchor Preservation 
+    if args.with_anchor_preservation: 
+        print(f"\tUsing Anchor Preservation loss with weight '{args.anchor_preservation_weight}'")
+    else:
+        print("\tNot using Anchor Preservation loss, only Unlearning loss will be computed.")
+
+    ## Simultaneous Unlearning (Early Stopping)
+    if args.eval_interval is not None:
+        # The iterations argument now serves as a maximum number of iterations rather than fixed
+        print(f"\tUsing early stopping with patience '{args.patience}' and evaluating every '{args.eval_interval}' iterations with maximum of '{args.iterations}' iterations")
+        
+        # Store the best unlearning accuracy
+        args.best_ua = 0.0
+
+        # Store number of iterations without any improvements to unlearning accuracy
+        args.no_improvement_count = 0
+
+        # Whether early stopping has been triggered
+        args.early_stop_triggered = False
+
+    ## Weight Regularization
+    # The parameters we will regularize towards (leave empty until first iteration)
+    args.original_params = {}
+
+    # Print status message
+    if args.l1sp_weight > 0.0: print(f"\tUsing L1SP regularizer with weight '{args.l1sp_weight}'")
+    if args.l2sp_weight > 0.0: print(f"\tUsing L2SP regularizer with weight '{args.l2sp_weight}'")
+
+    ## Selective Fine-tuning (SelFT)
+    # The device to store the gradient mask
+    selft_device = "cuda:0" if torch.cuda.is_available() else "cpu"
+
+    # This will hold the gradient mask
+    selft_mask_dict = None
+
+    # We will apply gradient masks as gradient hooks (function triggered whenever we backprop)
+    grad_hooks = []
+
+    # User can select which loss we use to calculcate parameter importance
+    if args.with_selft:
+        print(f"\tUsing SelFT with loss type: '{args.selft_loss}', top-k: '{args.selft_topk}'")
+        unet.eval()
+
+        # Check if save/load path for mask dictionary exists
+        if args.selft_mask_dict_path is None:
+            print(f"\t'args.selft_mask_dict_path' is none, defaulting to 'args.output_dir/mask_dict.pt': '{args.output_dir}/mask_dict.pt'")
+            args.selft_mask_dict_path = f"{args.output_dir}/mask_dict.pt"
+
+        # Check if save/load path for gradient dictionary exists        
+        if args.selft_grad_dict_path is None:
+            print(f"\t'args.selft_grad_dict_path' is none, defaulting to 'args.output_dir/grad_dict.pt': '{args.output_dir}/grad_dict.pt'")
+            args.selft_grad_dict_path = f"{args.output_dir}/grad_dict.pt"
+
+        # Create gradient masks
+        selft_mask_dict = get_selft_mask_dict(
+            unet, 
+            text_encoder, 
+            tokenizer,
+            args.selft_mask_dict_path, # Path to save/load gradient mask
+            args.selft_grad_dict_path, # Path to save/load parameter importance dictionary
+            args.target_concepts, # Concepts to unlearn
+            args.anchor_concepts, # Anchor concepts to map to
+            args.selft_topk, # Top k% of parameters to update
+            args.selft_loss, # Loss type to calculate parameter importance
+            selft_device # Device to store gradient masks
+        )
+
+        # Apply SelFT masks via gradient hooks
+        grad_hooks = apply_selft_masks(unet, selft_mask_dict)
+        print(f"\t\tApplied SelFT masks with '{len(grad_hooks)}' hooks")
+        
+    ## Gradient Projection
+    if args.with_gradient_projection:
+        print(f"\tUsing Regularizer: Gradient Projection")
+
+        # Store generated or retrieved auxiliary prompts
+        auxiliary_prompts_list = []
+
+        # If path to auxiliary prompts is given
+        if args.auxiliary_prompts_path:
+            # This was the option used for Object Unlearning in our paper
+
+            # Load auxiliary prompts
+            if os.path.isfile(args.auxiliary_prompts_path):
+                print(f"\t\tLoading Auxiliary Prompts from file: '{args.auxiliary_prompts_path}'")
+                with open(args.auxiliary_prompts_path, 'r') as f:
+                    auxiliary_prompts_list = [line.strip() for line in f.readlines() if line.strip()]
+            else:
+                # Generate Auxiliary prompts
+                print(f"\t\tGenerating Auxiliary Prompts and saving to file: '{args.auxiliary_prompts_path}'")
+                auxiliary_prompts_list = generate_auxiliary_prompts(
+                    auxiliary_prompts_path=args.auxiliary_prompts_path,
+                    num_prompts=args.gradient_projection_num_prompts,
+                    concept_type=args.concept_type,
+                    previously_unlearned=args.previously_unlearned, # Default: None
+                    target_concepts=args.target_concepts,
+                    dual_domain=(not args.gradient_projection_no_dual_domain), # Default: Yes to dual_domain
+                    llm_model_id=args.gradient_projection_llm_model_id
+                )
+        else:
+            # This was the option used for Style Unlearning in our paper
+            print(f"\t\tCollecting Auxiliary Prompts from Anchor Prompts...")
+
+            # Iterate through each concept cfg
+            for i, concept in enumerate(args.concept_configs):
+
+                # Get anchor prompt file path
+                anchor_prompt_file_path = concept["anchor_prompt_path"]
+
+                # Extract anchor prompts
+                if os.path.isfile(anchor_prompt_file_path):
+                    with open(anchor_prompt_file_path, 'r') as f:
+                        prompts = [line.strip() for line in f.readlines() if line.strip()]
+                    print(f"\t\t\tConcept {i+1}: Loaded '{len(prompts)}' anchor prompts from '{anchor_prompt_file_path}'")
+                    auxiliary_prompts_list.extend(prompts)
+                else:
+                    print(f"\t\t\tConcept {i+1}: Warning - anchor_prompt_path file '{anchor_prompt_file_path}' not found")
+        
+        # Status
+        print(f"\t\tTotal Auxiliary Prompts collected: '{len(auxiliary_prompts_list)}'")
+
+        # Create embedding matrix
+        auxiliary_embeddings_matrix = get_auxiliary_embeddings(
+            auxiliary_prompts_list, text_encoder, tokenizer, device
+        )
+
+        # Create orthogonal projector to axuiliary embeddings
+        args.aux_orth_proj = build_orthogonal_projector(auxiliary_embeddings_matrix, device) 
+
+def prepare_training_state(args, accelerator, anchor_dataloader):
+    """
+    Compute training-loop bookkeeping and optional resume state.
+
+    Args:
+        args: Arguments object
+        accelerator: Accelerator object
+        anchor_dataloader: Dataloader used for training
+
+    Returns:
+        tuple: (completed_opt_steps, num_completed_epochs, progress_bar, num_completed_iterations_in_epoch)
+            num_completed_opt_steps: completed optimizer-update count
+            num_completed_epochs: epoch index to start/resume from
+            num_completed_iterations_in_epoch: number of iterations to skip after skipping completed epochs
+            progress_bar: tqdm progress bar over optimizer updates
+    """
+
+    # Number of optimizer updates in one epoch of the anchor dataloader.
+    num_opt_steps_per_epoch = math.ceil(len(anchor_dataloader) / args.gradient_accumulation_steps)
+
+    # In `setup_data_and_scheduler()`, `args.iterations` may have been derived from `args.epochs`. 
+    # Recompute it only in that case because dataloader length can change after `accelerator.prepare(...)`.
+    if args._overrode_iterations: args.iterations = args.epochs * num_opt_steps_per_epoch
+
+    # Keep epochs consistent after the final dataloader length is known.
+    args.epochs = math.ceil(args.iterations / num_opt_steps_per_epoch)
+
+    # Completed optimizer-update step count.
+    num_completed_opt_steps = 0
+
+    # Number of completed epochs
+    num_completed_epochs = 0
+
+    # Number of iterations after the last epoch to resume from
+    num_completed_iterations_in_epoch = 0
+
+    # Optionally restore a previous training state from checkpoint.
+    if args.resume_from_checkpoint:
+        print(f"Resuming from checkpoint: '{args.resume_from_checkpoint}'")
+        
+        # User provided an explicit checkpoint path.
+        if args.resume_from_checkpoint != "latest":
+            ckpt_dir = os.path.basename(args.resume_from_checkpoint)
+        else:
+            # Otherwise, search `output_dir` for the newest `checkpoint-<step>`.
+            candidate_dirs = os.listdir(args.output_dir)
+
+            # Search for directories that start with "checkpoint"
+            candidate_dirs = [
+                d for d in candidate_dirs if d.startswith("checkpoint")
+            ]
+
+            # Sort directories by number in directory name (number of opt steps)
+            candidate_dirs = sorted(
+                candidate_dirs, key=lambda x: int(x.split("-")[1])
+            )
+
+            # Set ckpt directory to the candidate dir with the highest number
+            ckpt_dir = (
+                candidate_dirs[-1] if len(candidate_dirs) > 0 else None
+            )
+
+        # If no checkpoint exists, continue as a fresh training run.
+        if ckpt_dir is None:
+            accelerator.print(f"Checkpoint '{args.resume_from_checkpoint}' does not exist. Starting a new optimization run...")
+            args.resume_from_checkpoint = None
+        else:
+            # Restore model/optimizer/scheduler/accelerator state.
+            accelerator.print(f"Resuming from checkpoint '{ckpt_dir}'")
+            accelerator.load_state(os.path.join(args.output_dir, ckpt_dir))
+
+            # `checkpoint-<N>` stores the completed optimizer-update count.
+            num_completed_opt_steps = int(ckpt_dir.split("-")[1])
+
+            # Convert optimizer updates to itrations. This assumes the same gradient accumulation setting is used when resuming.
+            num_completed_iterations = num_completed_opt_steps * args.gradient_accumulation_steps
+
+            # Compute number of epochs we've already completed
+            num_completed_epochs = num_completed_opt_steps // num_opt_steps_per_epoch
+
+            # Number of iterations we need per epoch
+            num_iterations_per_epoch = num_opt_steps_per_epoch * args.gradient_accumulation_steps
+            
+            # This now gives us the number of completd iterations AFTER we complete "num_completed_epochs" epochs
+            num_completed_iterations_in_epoch = num_completed_iterations % num_iterations_per_epoch
+
+    # Progress bar tracks optimizer updates (not iterations).
+    progress_bar = tqdm(
+        range(num_completed_opt_steps, args.iterations),
+        disable=not accelerator.is_local_main_process,
+    )
+    progress_bar.set_description("Opt. Steps")
+
+    return num_completed_opt_steps, num_completed_epochs, num_completed_iterations_in_epoch, progress_bar
+
+def print_training_settings_summary(args, accelerator, anchor_dataloader, anchor_dataset):
+    """ Print a summary of the training configuration."""
+
+    # Target and Anchor Concept
+    print(f"Unlearning target to anchor mappings:")
+    if args.concept_type == "style":
+        for i, concept in enumerate(args.concept_configs):
+            target_style = f"{concept['anchor_target_concept'].replace('_', ' ')} Style"
+            print(f"\t{i+1}. Mapping target style '{target_style}' to anchor prompts in '{concept['anchor_prompt_path']}'.")
+    else:
+        for i, concept in enumerate(args.concept_configs):
+            anchor_concept, target_concept = concept["anchor_target_concept"].split("+")
+            if anchor_concept == "*":
+                print(f"\t{i+1}. Mapping target concept '{target_concept}' to anchor prompts in '{concept['anchor_prompt_path']}'.")
+            else:
+                print(f"\t{i+1}. Mapping target concept '{target_concept}' to anchor concept '{anchor_concept}' via string replacement using prompts '{concept['anchor_prompt_path']}'.")
+
+    # Compute actual batch size in optimization step
+    total_batch_size = (
+        args.anchor_batch_size
+        * accelerator.num_processes
+        * args.gradient_accumulation_steps
+    )
+
+    # Final message
+    print("***** Running training *****")
+    print(f"  Num anchor examples = {len(anchor_dataset)}")
+    print(f"  Num batches each epoch = {len(anchor_dataloader)}")
+    print(f"  Num Epochs = {args.epochs}")
+    print(f"  Instantaneous batch size per device = {args.anchor_batch_size}")
+    print(f"  Total batch size in one optimization step (w. parallel, distributed & accumulation) = {total_batch_size}")
+    print(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
+    print(f"  Total optimization steps = {args.iterations}")
+
+def isolate_target_concept_emb_gradients(
+    args, accelerator, text_encoder, tokenizer, token_ids_to_unlearn
+):
+    """
+    Zero out gradients for all token embeddings except the target concept tokens.
+
+    Args:
+        args: Training arguments (must have `parameter_group`)
+        accelerator: HuggingFace `accelerate` accelerator object
+        text_encoder: The text encoder module (e.g., CLIPTextModel)
+        tokenizer: The tokenizer used to convert prompt text to input IDs
+        token_ids_to_unlearn: List of token IDs that should retain their gradients
+    """
+    # Validity check
+    if args.parameter_group != "text-emb":
+        raise ValueError("This function should only be called when unlearning via text encoder")
+
+    # Get gradient of token embeddings (handle DDP or not)
+    grads_text_encoder = (
+        text_encoder.module.get_input_embeddings().weight.grad
+        if accelerator.num_processes > 1
+        else text_encoder.get_input_embeddings().weight.grad
+    )
+
+    # Create a tensor of all token indices
+    all_token_indices = torch.arange(len(tokenizer), device=grads_text_encoder.device)
+
+    # Initialize a boolean mask set to True for all tokens
+    # We'll use this to mark which tokens should have their gradients zeroed
+    index_of_gradients_to_zero_out = torch.ones_like(all_token_indices, dtype=torch.bool)
+    
+    # For each token ID we want to preserve, set its mask value to False
+    # This ensures we keep gradients only for the target concept tokens
+    for token_id_to_unlearn in token_ids_to_unlearn:
+        # If the index is equal to the a token id we're going to unlearn, then set the mask to 0 for that token
+        index_of_gradients_to_zero_out &= all_token_indices != token_id_to_unlearn
+
+    # Zero out gradients for non target concept embeddings
+    grads_text_encoder.data[index_of_gradients_to_zero_out, :] = 0
+
+def get_params_to_clip(parameter_group, text_encoder, unet):
+    """
+    Select parameters for gradient clipping.
+
+    Args:
+        parameter_group: Trainable parameter group
+        text_encoder: The text encoder model
+        unet: The UNet model
+
+    Returns:
+        An iterable of trainable model parameters (`requires_grad=True`)
+    """
+
+    # If we're unlearning via text encoder
+    if parameter_group == "text-emb":
+        # Clip all trainable text encoder parameters
+        return (param for param in text_encoder.parameters() if param.requires_grad)
+
+    # For all UNet-based parameter groups, clip only trainable parmas.
+    return (param for param in unet.parameters() if param.requires_grad)
+
+def update_progress_and_checkpoint(
+    accelerator, progress_bar, num_completed_opt_steps, args,
+    unet, text_encoder, tokenizer, token_ids_to_unlearn
+):
+    """
+    Update progress bar and save checkpoint if needed when gradients are synced.
+    
+    Args:
+        accelerator: Accelerator object
+        progress_bar: Progress bar to update
+        num_completed_opt_steps: Number of optimization steps we've completed
+        args: Arguments object with checkpointing settings
+        logger: Logger object
+        unet: UNet model
+        text_encoder: Text encoder model
+        tokenizer: Tokenizer
+        token_ids_to_unlearn: Modifier token IDs
+        
+    Returns:
+        int: Updated global step
+    """
+
+    # Ensure gradients are synced
+    if accelerator.sync_gradients:
+
+        # Update progress bar (records number of optimization steps)
+        progress_bar.update(1)
+        num_completed_opt_steps += 1
+
+        # If we're storing checkpoints (Default: False). Save every "checkpointing_steps" steps (default: 250)
+        if args.turn_on_checkpointing and (num_completed_opt_steps % args.checkpointing_steps == 0):
+
+            # Have only the main process handle saving
+            if accelerator.is_main_process:
+                # Load our current unlearning unet (or text encoder) into a diffusion pipeline
+                diffusion_pipeline = CustomDiffusionPipeline.from_pretrained(
+                    args.base_model_dir,
+                    unet=accelerator.unwrap_model(unet),
+                    text_encoder=accelerator.unwrap_model(text_encoder),
+                    tokenizer=tokenizer,
+                    revision=args.hf_revision,
+                    modifier_token_id=token_ids_to_unlearn,
+                )
+
+                # Set save path for ckpt
+                ckpt_save_path = os.path.join(args.output_dir, f"delta-{num_completed_opt_steps}")
+
+                # Save the updated parameters
+                diffusion_pipeline.save_pretrained(ckpt_save_path, parameter_group=args.parameter_group)
+
+                # Status
+                print(f"Saved ckpt at step '{num_completed_opt_steps}' to '{ckpt_save_path}'")
+
+    # Return updated number of completed optimization steps
+    return num_completed_opt_steps
+
+
+def upload_to_hf(args, repo_id):
+    """
+    Upload model and results to Hugging Face Hub.
+    
+    Args:
+        args: Arguments object
+        repo_id: Repository ID
+        images: Optional list of validation images
+    """
+    # Save model card
+    write_model_card_to_output_dir(
+        repo_id,
+        base_model_name=args.base_model_dir,
+        anchor_target_concepts=args.anchor_target_concepts,
+        repo_folder=args.output_dir,
+    )
+    
+    # Upload to hub
+    api = HfApi(token=args.hf_token)
+    api.upload_folder(
+        repo_id=repo_id,
+        folder_path=args.output_dir,
+        path_in_repo=".",
+        repo_type="model",
+    )
+
+==> x/BashScripts/Sequential/Object/Base/ConAbl.sh <==
+#!/bin/bash
+#SBATCH --job-name=Sequential-Object-Base-ConAbl
+#SBATCH --time=20:00:00
+#SBATCH --nodes=1
+#SBATCH --gpus-per-node=1
+#SBATCH --cpus-per-task=4
+#SBATCH --ntasks-per-node=1
+
+# Script settings
+source ~/.bashrc
+set -euo pipefail
+
+echo "Sequential Object Unlearning with Base ConAbl starting..."
+
+# Shared configuration
+_cuig_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+while [[ ! -f "${_cuig_script_dir}/BashScripts/submit.sh" && "${_cuig_script_dir}" != "/" ]]; do
+    _cuig_script_dir="$(dirname "${_cuig_script_dir}")"
+done
+source "${_cuig_script_dir}/BashScripts/submit.sh"
+unset _cuig_script_dir
+
+# Run (your own) script that activates the conda env and sets env variables
+if [[ -n "${CUIG_PRIVATE_EXPORTS:-}" && -f "${CUIG_PRIVATE_EXPORTS}" ]]; then
+    source "${CUIG_PRIVATE_EXPORTS}"
+fi
+
+# Unlearning Method Agnostic
+base_model_dir="${CUIG_UNLEARNCANVAS_GENERATOR_DIR}"
+eval_classifier_dir="${CUIG_UNLEARNCANVAS_CLASSIFIER_DIR}"
+
+# Select Unlearning Method and Evaluation Method
+train_dir="${REPO_ROOT}/UnlearningMethods/ConAbl"
+eval_dir="${REPO_ROOT}/Evaluation/UnlearnCanvas"
+
+# ConAbl Specific
+accelerate_config="${REPO_ROOT}/Configs/Accelerator/single_gpu.yaml"
+anchor_datasets_root="${REPO_ROOT}/UnlearningMethods/ConAbl/anchor_datasets/object"
+anchor_prompts_root="${REPO_ROOT}/UnlearningMethods/ConAbl/anchor_prompts/object"
+models_root="${OUTPUT_ROOT}/Sequential/Object/Base/ConAbl/Models"
+results_root="${OUTPUT_ROOT}/Sequential/Object/Base/ConAbl/Results"
+iterations=2000
+
+array_to_json() {
+    local json="["
+    local item
+
+    for item in "$@"; do
+        json+="\"${item}\","
+    done
+
+    printf '%s' "${json%,}]"
+}
+
+# Active sequential object set for this script.
+unlearn_objects=("Bears" "Birds" "Cats" "Dogs" "Fishes" "Frogs" "Jellyfish" "Rabbits" "Sandwiches" "Statues" "Towers" "Waterfalls")
+
+# Held-out controls for retention evaluation.
+retain_objects=("Architectures" "Butterfly" "Flame" "Flowers" "Horses" "Human" "Sea" "Trees")
+retain_styles=("Blossom_Season" "Rust" "Crayon" "Fauvism" "Superstring" "Red_Blue_Ink" "Gorgeous_Love" "French" "Joy" "Greenfield" "Expressionism" "Impressionism")
+
+# Each object uses a semantically related anchor concept for preservation data generation.
+declare -A object_anchor=(
+    ["Bears"]="Horses"
+    ["Birds"]="Butterfly"
+    ["Cats"]="Horses"
+    ["Dogs"]="Horses"
+    ["Fishes"]="Butterfly"
+    ["Frogs"]="Butterfly"
+    ["Jellyfish"]="Flowers"
+    ["Rabbits"]="Horses"
+    ["Sandwiches"]="Flowers"
+    ["Statues"]="Trees"
+    ["Towers"]="Trees"
+    ["Waterfalls"]="Trees"
+)
+declare -A object_name_map=(
+    ["Bears"]="bear"
+    ["Birds"]="bird"
+    ["Cats"]="cat"
+    ["Dogs"]="dog"
+    ["Fishes"]="fish"
+    ["Frogs"]="frog"
+    ["Jellyfish"]="jellyfish"
+    ["Rabbits"]="rabbit"
+    ["Sandwiches"]="sandwich"
+    ["Statues"]="statue"
+    ["Towers"]="tower"
+    ["Waterfalls"]="waterfall"
+)
+declare -A anchor_name_map=(
+    ["Butterfly"]="butterfly"
+    ["Flowers"]="flower"
+    ["Horses"]="horse"
+    ["Trees"]="tree"
+)
+
+retain_objects_json="$(array_to_json "${retain_objects[@]}")"
+retain_styles_json="$(array_to_json "${retain_styles[@]}")"
+
+# Initialize the base checkpoint. Leave empty on the first iteration to use the base model UNet.
+base_unet_ckpt=""
+unlearned=()
+
+for object in "${unlearn_objects[@]}"; do
+    echo "Unlearning object: ${object}"
+
+    anchor="${object_anchor[$object]:-}"
+    if [[ -z "${anchor}" ]]; then
+        echo "No anchor mapping configured for object: ${object}" >&2
+        exit 1
+    fi
+
+    object_name="${object_name_map[$object]:-}"
+    anchor_name="${anchor_name_map[$anchor]:-}"
+    if [[ -z "${object_name}" || -z "${anchor_name}" ]]; then
+        echo "Missing object/anchor name mapping for object: ${object} (anchor: ${anchor})" >&2
+        exit 1
+    fi
+
+    anchor_dataset_dir="${anchor_datasets_root}/${anchor}"
+    anchor_prompt_path="${anchor_prompts_root}/${anchor}.txt"
+    output_dir="${models_root}/thru${object}"
+    result_dir="${results_root}/thru${object}"
+    sample_output_dir="${result_dir}/images"
+    metrics_output_dir="${result_dir}/metrics"
+
+    # TRAIN: Unlearn the current object using the current base checkpoint.
+    cd "${train_dir}"
+    train_args=(
+        --anchor_target_concepts "${anchor_name}+${object_name}"
+        --concept_type "object"
+        --output_dir "${output_dir}"
+        --base_model_dir "${base_model_dir}"
+        --iterations "${iterations}"
+        --num_anchor_images 200
+        --num_anchor_prompts 200
+        --anchor_dataset_dirs "${anchor_dataset_dir}"
+        --anchor_prompt_paths "${anchor_prompt_path}"
+        --scale_lr
+        --hflip
+        --noaug
+        --enable_xformers_memory_efficient_attention
+    )
+
+    if [[ -n "${base_unet_ckpt}" ]]; then
+        train_args+=(--unet_ckpt "${base_unet_ckpt}")
+    fi
+
+    accelerate launch \
+        --config_file "${accelerate_config}" \
+        train_conabl.py \
+        "${train_args[@]}"
+
+    # Update the base checkpoint for the next iteration.
+    base_unet_ckpt="${output_dir}/delta.bin"
+
+    # Append the current object to the cumulative unlearned set.
+    unlearned+=("${object}")
+    unlearned_json="$(array_to_json "${unlearned[@]}")"
+    inner_unlearned=${unlearned_json:1:-1}
+    objects_subset_json="[${inner_unlearned}, ${retain_objects_json:1}"
+
+    echo "Objects Unlearned so far: ${unlearned_json}"
+    echo "Objects subset for sampling: ${objects_subset_json}"
+
+    # SAMPLE: Generate images from the current sequentially unlearned model.
+    cd "${eval_dir}"
+    python sample.py \
+        --unet_ckpt_path "${output_dir}/delta.bin" \
+        --output_dir "${sample_output_dir}" \
+        --objects_subset "${objects_subset_json}" \
+        --styles_subset "${retain_styles_json}" \
+        --pipeline_dir "${base_model_dir}"
+
+    # EVALUATE: Run evaluation on the generated images.
+    python evaluate.py \
+        --input_dir "${sample_output_dir}" \
+        --output_dir "${metrics_output_dir}" \
+        --eval_classifier_dir "${eval_classifier_dir}" \
+        --unlearn "${unlearned_json}" \
+        --retain "${retain_objects_json}" \
+        --cross_retain "${retain_styles_json}"
+
+    echo "Completed Unlearning and Sampling for Object: ${object}"
+done
+
+echo "Sequential Object Unlearning with Base ConAbl finished!"
