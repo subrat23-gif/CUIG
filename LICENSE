@@ -19,3 +19,21 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+
+
+ADDITIONAL RESEARCH TASK CODE — LICENSING NOTICE
+
+The MIT License and copyright notice above are reproduced from the official
+CUIG repository and apply to the upstream CUIG material to which that license
+applies. They must be retained with that material.
+
+The additional research-task files in this repository are not automatically
+covered by the upstream copyright attribution merely because they are stored
+alongside CUIG. Their authorship and license must be identified by the
+contributors who own those files. Before distributing this repository, the
+maintainer should add the correct copyright holder(s) and an explicit license
+for the independently authored task files, and preserve any third-party
+notices and file-level licenses.
+
+Do not remove, replace, or misattribute upstream copyright notices.
